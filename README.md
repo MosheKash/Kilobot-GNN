@@ -8,6 +8,8 @@ passes the fixed robots along the walls. After that its wheels slip and its gues
 
 ![The same swarm after three episodes. Sharing true positions helps a lot, sharing estimates hurts](docs/figures/results.png)
 
+<sub>One example swarm, chosen to show the effect. The percentages are averages over 30 runs.</sub>
+
 It makes things worse. Sharing true positions would more than double the success rate, so communication is worth a lot.
 But robots don't know when their own estimate is wrong, and neighbours who keep listening to a wrong estimate end up
 wrong in the same direction. Reinforcement learning did not find a way around this.
