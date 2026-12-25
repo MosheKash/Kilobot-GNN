@@ -175,6 +175,61 @@ def wall_labels_from_targets(tape, min_votes = 3):
     return out
 
 
+def wall_labels_renewal(tape):
+    """The wall label for a renewal-oracle tape: per decision, not per sequence.
+
+    wall_labels_from_targets votes ONE wall per sequence, which is right for
+    simple_oracle (it latches one wall for good) and wrong for renewal_oracle,
+    which follows a wall to its corner, pivots and follows the next one. What
+    the oracle-form head consumes is not the wall's name but the tangent the
+    command steers along, so the label is that tangent's clockwise wall,
+    recovered per decision with the same inversion (implied goal = heading +
+    asin(turn), nearest cardinal) -- counter-clockwise travel along a wall then
+    labels the opposite wall, whose clockwise tangent IS the direction driven,
+    which is exactly what the head needs. Within each contiguous
+    wall_following run the usable decisions' labels are forward-filled (and
+    the run's first one back-filled to its start); every other decision is -1.
+
+    Returns (T, R) longs in WALL_NAMES order.
+    """
+    import numpy as np
+    v = tape["valid"]
+    st = tape["state"]
+    prop = tape["prop"].float()
+    tgt = tape["tgt"].float()
+    wf = v & (st == BC_STATES.index("wall_following"))
+    L, Rw = tgt[..., 0], tgt[..., 1]
+    tot = (L + Rw).clamp(min = 1e-6)
+    turn = -(L - Rw) * 1.8 / (0.7 * tot)
+    usable = wf & (L > 0.02) & (L < 0.98) & (Rw > 0.02) & (Rw < 0.98) & (tot > 0.2) \
+             & (turn.abs() < 0.9) & ((turn.abs() - 0.45).abs() > 0.02)
+    th_g = torch.atan2(prop[..., 10], prop[..., 11]) + torch.asin(turn.clamp(-1, 1))
+    k = torch.round(th_g / (math.pi / 2)).long() % 4
+    wall = torch.tensor([0, 3, 2, 1], device = k.device)[k]
+    wf_n, us_n, wall_n = wf.cpu().numpy(), usable.cpu().numpy(), wall.cpu().numpy()
+    T, R = wf_n.shape
+    out = np.full((T, R), -1, dtype = np.int64)
+    for j in range(R):
+        col = wf_n[:, j]
+        if not col.any():
+            continue
+        edges = np.diff(np.concatenate([[0], col.astype(np.int8), [0]]))
+        starts, ends = np.nonzero(edges == 1)[0], np.nonzero(edges == -1)[0]
+        for s0, e0 in zip(starts, ends):
+            u = np.nonzero(us_n[s0:e0, j])[0]
+            if len(u) == 0:
+                continue
+            lab = np.full(e0 - s0, -1, dtype = np.int64)
+            lab[u] = wall_n[s0:e0, j][u]
+            # forward fill, then back-fill the head of the run
+            idx = np.where(lab >= 0, np.arange(e0 - s0), 0)
+            np.maximum.accumulate(idx, out = idx)
+            lab = lab[idx]
+            lab[:u[0]] = lab[u[0]]
+            out[s0:e0, j] = lab
+    return torch.from_numpy(out).to(v.device)
+
+
 def alignment_weights(tape, n_bins = 5, cap = 6.0):
     """Per-decision weights that stop the aligned majority drowning the rest.
 
@@ -259,6 +314,73 @@ def forward_chunk(actor, tc, prop, valid, h):
     return motors, logit, g, h, state_logits, wall_logits
 
 
+# ─── distillation (--distill-from) ───────────────────────────────────────────
+
+def load_teacher(path, device):
+    """A frozen actor rebuilt from its own checkpoint: meta for the form flags,
+    tensors for the widths (the eval harness's rule)."""
+    from config import Config
+    from kilobot_gnn import widths_from_state_dict
+    blob = torch.load(path, map_location = "cpu", weights_only = False)
+    meta = blob.get("meta", {}) or {}
+    sd = blob["actor"]
+    cfg = Config()
+    cfg.actor_type = "gru_split_observation"
+    cfg.device = device
+    cfg.split_activation = meta.get("activation", "elu")
+    for k in ("use_arrived_head", "use_turn_anchor", "use_state_head", "use_wall_head",
+              "use_steer_feature", "use_oracle_head", "fix_path_proprio", "peak_obs_proprio",
+              "peak_servo"):
+        setattr(cfg, k, bool(meta.get(k, False)))
+    cfg.oracle_residual = float(meta.get("oracle_residual", 0.05))
+    cfg.oracle_residual_turn = float(meta.get("oracle_residual_turn", 0.0))
+    cfg.oracle_head_form = str(meta.get("oracle_head_form", "simple"))
+    for k, v in widths_from_state_dict(sd).items():
+        setattr(cfg, "split_" + k, v)
+    teacher = build_actor(cfg).to(device)
+    teacher.load_state_dict(sd)
+    teacher.eval()
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+    return teacher
+
+
+@torch.no_grad()
+def distill_targets(teacher, tape, device, chunk = 256, batch = 256):
+    """Replace the tape's motor targets with `teacher`'s own command, rolled over
+    each recorded sequence from a cold start on the clean observations (the same
+    roll evaluate() scores). Arrived decisions keep the tape's target: the
+    teacher's stop is its deploy-time arrival, not its motor head.
+
+    Why distil at all: the tape's targets are the oracle's, which steers by its
+    own private filter, so part of them is not a function of the actor's inputs.
+    A clone's command is, so a plain head can fit it exactly. Returns the
+    fraction of decisions whose target changed by more than 0.05.
+    """
+    arrived_idx = BC_STATES.index(ARRIVED)
+    T, R = tape["valid"].shape
+    changed = total = 0
+    for b0 in range(0, R, batch):
+        b1 = min(b0 + batch, R)
+        h = teacher.initial_hidden(b1 - b0, device = device)
+        for t0 in range(0, T, chunk):
+            t1 = min(t0 + chunk, T)
+            v = tape["valid"][t0:t1, b0:b1].to(device)
+            if not bool(v.any()):
+                continue
+            tc = tape["tc"][t0:t1, b0:b1].to(device).float()
+            prop = tape["prop"][t0:t1, b0:b1].to(device).float()
+            motors, _, _, h, _, _ = forward_chunk(teacher, tc, prop, v, h)
+            old = tape["tgt"][t0:t1, b0:b1].to(device).float()
+            st = tape["state"][t0:t1, b0:b1].to(device)
+            take = (v & (st != arrived_idx)).unsqueeze(2)
+            new = torch.where(take, motors, old)
+            changed += int((((new - old).abs().amax(dim = 2) > 0.05) & v).sum())
+            total += int(v.sum())
+            tape["tgt"][t0:t1, b0:b1] = new.to(tape["tgt"].device, tape["tgt"].dtype)
+    return changed / max(total, 1)
+
+
 # ─── the steering channel ────────────────────────────────────────────────────
 
 def turn_from_motors(L, R):
@@ -325,7 +447,7 @@ def evaluate(actor, tape, device, chunk = 256, batch = 256, skip_arrived = True,
     # held-out accuracy is the thing to watch when the steering error moves.
     sh_ok = sh_n = wh_ok = wh_n = 0
     # Per-robot mean steering error during wall_following. The controls in
-    # docs/tuning.md phase 159 are unambiguous about which kind of error matters:
+    # docs/research/tuning.md phase 159 are unambiguous about which kind of error matters:
     # driving the ORACLE with i.i.d. noise of 0.12 leaves it at 0.98 stopped,
     # while a PERSISTENT per-robot bias of 0.10 drops it to 0.40. So a metric
     # that pools every decision hides the distinction it most needs to make.
@@ -578,6 +700,24 @@ def build_parser():
                     help = "the residual's DIFFERENTIAL half, bounded separately. The default "
                            "lets a learned correction move the steering variable by at most the "
                            "spread of the oracle's own steering during wall_following")
+    ap.add_argument("--fix-path-proprio", action = "store_true",
+                    help = "the tape carries config.py's fix_path_proprio column (+1 prop, last)")
+    ap.add_argument("--peak-obs-proprio", action = "store_true",
+                    help = "the tape carries config.py's peak_obs_proprio columns (+2 prop, after "
+                           "fix_path) and the actor reads them")
+    ap.add_argument("--peak-servo", action = "store_true",
+                    help = "config.py's peak_servo: the oracle-form wall slot steers with the "
+                           "offset servo on the peak columns (needs --peak-obs-proprio tapes)")
+    ap.add_argument("--state-skip-arrived", action = "store_true",
+                    help = "leave the arrived rows out of the state head's loss. With the "
+                           "oracle-form head, an `arrived` posterior IS a stop command (its "
+                           "closed form is (0, 0)), and on the tape `arrived` is the parked "
+                           "robot -- 40%% of decisions -- so the head can learn to stop on a "
+                           "parked-looking observation anywhere. With the closed-form arrival "
+                           "gate at deployment the gate is then the only stop")
+    ap.add_argument("--oracle-head-form", default = "simple", choices = ["simple", "renewal"],
+                    help = "which teacher's closed forms --oracle-head composes (config.py's "
+                           "oracle_head_form)")
     ap.add_argument("--steer-weight", type = float, default = 0.0,
                     help = "extra loss on the DIFFERENTIAL of the wheel pair, on top of the plain "
                            "MSE. The two wheels' common and differential modes are orthogonal, and "
@@ -597,13 +737,15 @@ def build_parser():
                     help = "reweight wall_following/navigating decisions by how misaligned the "
                            "robot is with the direction it is being steered toward. The teacher "
                            "holds itself within 5 degrees essentially always, so those states are "
-                           "99.9% of its own data and the clone's own failures live outside them")
-    ap.add_argument("--wall-label", default = "latched", choices = ["latched", "recent"],
+                           "99.9%% of its own data and the clone's own failures live outside them")
+    ap.add_argument("--wall-label", default = "latched", choices = ["latched", "recent", "renewal"],
                     help = "which wall the auxiliary head is trained to name. `latched` is the "
                            "one simple_oracle actually steers by, recovered from its own commands "
                            "(wall_labels_from_targets); `recent` is the last one observed, which "
                            "is what the first version of this head used and is wrong wherever a "
-                           "robot has touched more than one wall")
+                           "robot has touched more than one wall; `renewal` is the per-decision "
+                           "label for renewal_oracle tapes (wall_labels_renewal), which change "
+                           "walls at every corner")
     ap.add_argument("--obs-noise", type = float, default = 0.0,
                     help = "standard deviation of Gaussian noise added to the observation "
                            "during training only. A behaviour-cloned policy is brittle exactly "
@@ -629,6 +771,10 @@ def build_parser():
     ap.add_argument("--head-hidden", type = int, default = None)
     ap.add_argument("--upscale-hidden", type = int, default = None)
     ap.add_argument("--init", default = None, help = "warm-start from this actor checkpoint")
+    ap.add_argument("--distill-from", default = None,
+                    help = "train on this frozen actor checkpoint's own motor command (rolled over "
+                           "the tapes) instead of the oracle's; arrived decisions and every other "
+                           "label stay the tape's. Off: the oracle's targets, as before")
     ap.add_argument("--device", default = "cuda")
     ap.add_argument("--seed", type = int, default = 0)
     ap.add_argument("--eval-every", type = int, default = 1)
@@ -649,6 +795,10 @@ def make_cfg(args, tc_dim, prop_dim):
     cfg.use_oracle_head = bool(args.oracle_head)
     cfg.oracle_residual = args.oracle_residual
     cfg.oracle_residual_turn = args.oracle_residual_turn
+    cfg.oracle_head_form = args.oracle_head_form
+    cfg.fix_path_proprio = args.fix_path_proprio
+    cfg.peak_obs_proprio = args.peak_obs_proprio
+    cfg.peak_servo = args.peak_servo
     if cfg.use_oracle_head and not (args.state_head_weight > 0 and args.wall_head_weight > 0):
         raise SystemExit("--oracle-head mixes by the state and wall heads' posteriors, so it "
                          "needs --state-head-weight and --wall-head-weight above 0")
@@ -693,6 +843,13 @@ def main(argv = None):
         blob = torch.load(args.init, map_location = device, weights_only = False)
         actor.load_state_dict(blob["actor"] if "actor" in blob else blob)
         print("warm-started from %s" % args.init, flush = True)
+    if args.distill_from:
+        teacher = load_teacher(args.distill_from, device)
+        for name, tape in (("train", train), ("val", val)):
+            frac = distill_targets(teacher, tape, device)
+            print("distill: %s motor targets <- %s (%.1f%% of decisions moved > 0.05)"
+                  % (name, args.distill_from, 100 * frac), flush = True)
+        del teacher
     n_params = sum(p.numel() for p in actor.parameters())
     print("actor: %d parameters (%.1f KB as int8), activation=%s, arrived_head=%s, turn_anchor=%s"
           % (n_params, n_params / 1024.0, args.activation, args.use_arrived_head, args.use_turn_anchor),
@@ -724,17 +881,17 @@ def main(argv = None):
           % (100 * pos, arrived_balance), flush = True)
 
     if args.wall_head_weight > 0:
-        wall_label = (wall_labels_from_targets(train) if args.wall_label == "latched"
-                      else wall_labels(train))
+        wall_label = {"latched": wall_labels_from_targets, "recent": wall_labels,
+                      "renewal": wall_labels_renewal}[args.wall_label](train)
         have = float((wall_label >= 0).float().mean())
         print("wall head: %s label, %.1f%% of decisions carry one" % (args.wall_label, 100 * have),
               flush = True)
     else:
         wall_label = None
     # the same latched-wall label on the VALIDATION tape, for scoring only
-    val_wall_label = (wall_labels_from_targets(val)
-                      if (args.wall_head_weight > 0 and args.wall_label == "latched")
-                      else (wall_labels(val) if args.wall_head_weight > 0 else None))
+    val_wall_label = ({"latched": wall_labels_from_targets, "recent": wall_labels,
+                       "renewal": wall_labels_renewal}[args.wall_label](val)
+                      if args.wall_head_weight > 0 else None)
     align_w = alignment_weights(train) if args.align_balance else None
     if align_w is not None:
         print("alignment balancing on: weights span %.2f..%.2f"
@@ -797,7 +954,14 @@ def main(argv = None):
                 st = train["state"][t0c:t1c][:, idx].to(device)
                 if args.obs_noise > 0:
                     tc = tc + torch.randn_like(tc) * args.obs_noise
+                    # peak_obs_proprio's offset column is 0 exactly when there is no
+                    # valid peak, and the servo branches on that: keep the sentinel
+                    # clean, or noise turns "no peak" rows into hard-steer ones
+                    no_peak = (prop[..., -2:-1] == 0) if args.peak_obs_proprio else None
                     prop = prop + torch.randn_like(prop) * args.obs_noise
+                    if no_peak is not None:
+                        prop = torch.cat([prop[..., :-2], torch.where(no_peak, torch.zeros_like(prop[..., -2:]),
+                                                                      prop[..., -2:])], dim = -1)
                 motors, logit, g, h_new, state_logits, wall_logits = forward_chunk(actor, tc, prop, v, h)
 
                 w = torch.zeros_like(v, dtype = torch.float32)
@@ -837,6 +1001,8 @@ def main(argv = None):
                     # padded steps are not decisions at all; both are dropped
                     # rather than given a substitute class.
                     keep = v & (st >= 0)
+                    if args.state_skip_arrived:
+                        keep = keep & (st != arrived_idx)
                     if bool(keep.any()):
                         ce = F.cross_entropy(state_logits[keep], st[keep])
                         loss = loss + args.state_head_weight * ce
@@ -941,7 +1107,12 @@ def save_actor(path, actor, args, epoch, scores):
                          "use_oracle_head": bool(args.oracle_head),
                          "oracle_residual": float(args.oracle_residual),
                          "oracle_residual_turn": float(args.oracle_residual_turn),
+                         "oracle_head_form": str(args.oracle_head_form),
+                         "fix_path_proprio": bool(args.fix_path_proprio),
+                         "peak_obs_proprio": bool(args.peak_obs_proprio),
+                         "peak_servo": bool(args.peak_servo),
                          "trainer": "bc_offline",
+                         "distilled_from": getattr(args, "distill_from", None),
                          "val": {k: v for k, v in (scores or {}).items()
                                  if isinstance(v, (int, float))}}}, tmp)
     os.replace(tmp, path)

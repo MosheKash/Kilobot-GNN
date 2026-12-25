@@ -944,7 +944,7 @@ def test_bc_update_trains_split_actor():
 
 def test_bc_update_extra_stats_are_populated_and_backward_compatible():
     # regression test for the extra parameter added to support richer
-    # per-iteration logging (docs/tuning.md): must be fully additive --
+    # per-iteration logging (docs/research/tuning.md): must be fully additive --
     # every existing caller that doesn't pass extra keeps getting exactly
     # the same single float return it always did.
     torch.manual_seed(0)

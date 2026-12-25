@@ -118,7 +118,7 @@ CKPT_EVERY = _env_int("KILOBOT_CKPT_EVERY", 10)
 RESUME = _env("KILOBOT_RESUME", None)
 MODE = _env("KILOBOT_MODE", "rl")               # "rl" or "bc"
 INIT_ACTOR = _env("KILOBOT_INIT_ACTOR", None)   # warm-start: load actor weights only
-# Quiet message start (docs/tuning.md phase 164): zero the split actor's
+# Quiet message start (docs/research/tuning.md phase 164): zero the split actor's
 # message head after the warm start loads, and (optionally) overwrite the
 # message dimensions' log-std, so broadcasts start at exactly zero -- the
 # distribution the BC tapes' receivers were trained on -- and exploration of
@@ -129,7 +129,7 @@ MSG_LOG_STD = _env_float("KILOBOT_MSG_LOG_STD", 0.0)
 # The player's KILOBOT_BAKE_ROTATION_STEPS. Default 0 here, NOT the player's
 # own default of 1: at 1, Unity's baked distance field (node[:, 4], and
 # therefore coverage, on_bonus, off_penalty and the legacy reward_shaping) is
-# formations.py's geometry rotated 90 degrees (docs/tuning.md phase 156).
+# formations.py's geometry rotated 90 degrees (docs/research/tuning.md phase 156).
 # eval_closed_loop.py has always passed 0 for this reason; the RL path must
 # too or it optimizes a different drawing.
 BAKE_ROTATION_STEPS = _env_int("KILOBOT_BAKE_ROTATION_STEPS", 0)
@@ -229,6 +229,17 @@ def warm_start_load(policy, path, device):
     state.pop("head_msg.weight", None)
     state.pop("head_msg.bias", None)
     actor = policy.actor
+    # The residual scales are not tensors, so load_state_dict cannot catch a
+    # mismatch: a pp_01 checkpoint (differential row zeroed, turn scale 0.3)
+    # built at the default turn scale 0.0 loads cleanly as plain D3 with no
+    # steering authority. Refuse instead.
+    meta = blob.get("meta", {}) or {}
+    if getattr(actor, "use_oracle_head", False):
+        for key in ("oracle_residual", "oracle_residual_turn"):
+            if key in meta and abs(float(meta[key]) - float(getattr(actor, key))) > 1e-9:
+                raise RuntimeError("warm start %s: checkpoint %s = %g but the actor was built with %g "
+                                   "-- set KILOBOT_%s to match" % (path, key, float(meta[key]),
+                                                                   float(getattr(actor, key)), key.upper()))
     if "up1.weight" in state:
         ckpt_in = int(state["up1.weight"].shape[1])
         ckpt_out = int(state["up1.weight"].shape[0])
@@ -318,8 +329,10 @@ def apply_warm_start_message_policy(policy, cfg):
                 policy.actor.head_msg.weight[0, H + 8] = 1.3
                 policy.actor.head_msg.weight[1, H + 9] = 1.3
                 policy.actor.head_msg.weight[2, H + 12] = 2.0
+                policy.actor.head_msg.bias[2] = float(getattr(cfg, "msg_conf_bias", 0.0))
                 print("beacon readout init: slots 0-2 echo own belief position/conf "
-                      "(broadcasts start as the honest protocol; slots 3-8 zero)")
+                      "(broadcasts start as the honest protocol; slots 3-8 zero; "
+                      "conf bias %+.2f)" % float(getattr(cfg, "msg_conf_bias", 0.0)))
             if getattr(cfg, "recv_gate", False):
                 # The learned receiver's gate starts at the status-quo
                 # receiver: pre-tanh +2.0 -> post-squash 0.964 -> g = 0.982,
@@ -352,6 +365,13 @@ def apply_warm_start_message_policy(policy, cfg):
                       "P(veto) ~ %.1e at iteration 0; the T1 writer's bias is "
                       "+2.0)" % (veto_init, p_veto))
             print("quiet message head: head_msg zeroed (broadcasts start at zero)")
+        # The known-answer gate's off-optimum start (config.msg_bias_offset_*):
+        # applied after every init above, so it shifts whatever start they set.
+        for slot, name in ((0, "msg_bias_offset_x"), (2, "msg_bias_offset_conf")):
+            off = float(getattr(cfg, name, 0.0))
+            if off != 0.0:
+                policy.actor.head_msg.bias[slot] += off
+                print("known-answer start: head_msg.bias[%d] %+.3f (%s)" % (slot, off, name))
         msg_log_std = float(getattr(cfg, "msg_log_std", 0.0))
         if msg_log_std != 0.0:
             import policy as policy_mod
@@ -370,11 +390,26 @@ def apply_warm_start_message_policy(policy, cfg):
                      math.exp(float(Config().log_std_init))))
 
 
+def apply_stop_init(policy, cfg):
+    """config.stop_sampled / arrived_bias_init (T2, phase 178): check the
+    combination and set head_arrived's initial bias. Runs after any warm start."""
+    if getattr(cfg, "stop_sampled", False):
+        if cfg.actor_type != "gru_split_observation" or policy.actor.head_arrived is None:
+            raise SystemExit("KILOBOT_STOP_SAMPLED needs the split actor with KILOBOT_USE_ARRIVED_HEAD=1")
+        if getattr(cfg, "split_advantage", False):
+            raise SystemExit("KILOBOT_STOP_SAMPLED is not wired for KILOBOT_SPLIT_ADVANTAGE")
+    b = float(getattr(cfg, "arrived_bias_init", 0.0))
+    if b != 0.0 and getattr(policy.actor, "head_arrived", None) is not None:
+        with torch.no_grad():
+            policy.actor.head_arrived.bias.fill_(b)
+        print("arrived head bias init %+.2f (p ~ %.3f at a zero trunk)" % (b, 1.0 / (1.0 + math.exp(-b))))
+
+
 def make_actor_opt(policy, cfg):
     """The actor optimizer, optionally with a separate learning rate for the
     message head.
 
-    Rationale (first real run, docs/tuning.md phase 167): Adam's updates are
+    Rationale (first real run, docs/research/tuning.md phase 167): Adam's updates are
     scale-free -- with a consistent +/- gradient an untrained head's weights
     random-walk to O(lr * sqrt(steps)) within one iteration regardless of
     gradient magnitude. The quiet message start (head_msg zeroed) therefore
@@ -396,7 +431,7 @@ def make_actor_opt(policy, cfg):
         # measured case for this: with the whole actor trainable at 600, the
         # reward's 256-tick windows never see a settled outcome and PPO
         # drifts the motor/arrival surface (T2-final settled 0.06 vs T1-fixed
-        # 0.42, stopped 0.56 vs 0.97 -- docs/tuning.md phase 173 fs1
+        # 0.42, stopped 0.56 vs 0.97 -- docs/research/tuning.md phase 173 fs1
         # addendum's aftermath). A frozen navigation surface turns the
         # environment's response to any transmission policy into a fixed
         # function, which is the well-posed case for learning an allocation.
@@ -709,6 +744,17 @@ def main():
     cfg.ppo_epochs = _env_int("KILOBOT_PPO_EPOCHS", cfg.ppo_epochs)
     cfg.minibatch = _env_int("KILOBOT_MINIBATCH", cfg.minibatch)
     cfg.gamma = _env_float("KILOBOT_GAMMA", cfg.gamma)
+    cfg.info_reward = _env_float("KILOBOT_INFO_REWARD", cfg.info_reward)
+    cfg.info_reward_clip = _env_float("KILOBOT_INFO_REWARD_CLIP", cfg.info_reward_clip)
+    cfg.info_credit = _env("KILOBOT_INFO_CREDIT", cfg.info_credit)
+    cfg.split_advantage = _env_bool("KILOBOT_SPLIT_ADVANTAGE", cfg.split_advantage)
+    cfg.msg_grad_shards = _env_int("KILOBOT_MSG_GRAD_SHARDS", cfg.msg_grad_shards)
+    cfg.msg_dump_dir = _env("KILOBOT_MSG_DUMP_DIR", cfg.msg_dump_dir)
+    cfg.msg_baseline = _env("KILOBOT_MSG_BASELINE", cfg.msg_baseline)
+    cfg.msg_baseline_folds = _env_int("KILOBOT_MSG_BASELINE_FOLDS", cfg.msg_baseline_folds)
+    cfg.msg_baseline_steps = _env_int("KILOBOT_MSG_BASELINE_STEPS", cfg.msg_baseline_steps)
+    cfg.msg_bias_offset_x = _env_float("KILOBOT_MSG_BIAS_OFFSET_X", cfg.msg_bias_offset_x)
+    cfg.msg_bias_offset_conf = _env_float("KILOBOT_MSG_BIAS_OFFSET_CONF", cfg.msg_bias_offset_conf)
     cfg.gae_lambda = _env_float("KILOBOT_GAE_LAMBDA", cfg.gae_lambda)
     cfg.max_grad_norm = _env_float("KILOBOT_MAX_GRAD_NORM", cfg.max_grad_norm)
     cfg.log_std_init = _env_float("KILOBOT_LOG_STD_INIT", cfg.log_std_init)
@@ -722,6 +768,7 @@ def main():
     cfg.stop_radius = _env_float("KILOBOT_STOP_RADIUS", cfg.stop_radius)
     cfg.global_shaping = _env_float("KILOBOT_GLOBAL_SHAPING", cfg.global_shaping)
     cfg.quiet_msg_head = _env_bool("KILOBOT_QUIET_MSG_HEAD", cfg.quiet_msg_head)
+    cfg.msg_conf_bias = _env_float("KILOBOT_MSG_CONF_BIAS", cfg.msg_conf_bias)
     cfg.msg_log_std = _env_float("KILOBOT_MSG_LOG_STD", cfg.msg_log_std)
     # config.motor_log_std's own comment is the full rationale. The short
     # version: the warm start is executed stochastically in RL but was
@@ -793,6 +840,8 @@ def main():
     cfg.bc_actor_eval_interval = _env_int("KILOBOT_BC_ACTOR_EVAL_INTERVAL", getattr(cfg, "bc_actor_eval_interval", 1))
     cfg.arrived_confidence_threshold = _env_float("KILOBOT_ARRIVED_CONFIDENCE_THRESHOLD", cfg.arrived_confidence_threshold)
     cfg.arrived_release_threshold = _env_float("KILOBOT_ARRIVED_RELEASE_THRESHOLD", getattr(cfg, "arrived_release_threshold", 0.0))
+    cfg.stop_sampled = _env_bool("KILOBOT_STOP_SAMPLED", cfg.stop_sampled)
+    cfg.arrived_bias_init = _env_float("KILOBOT_ARRIVED_BIAS_INIT", cfg.arrived_bias_init)
     # config.py's own arrived_freeze_hidden has the full rationale. Wired now
     # because every eval harness ran this OFF (the offline pipeline's tools
     # default it off: "a frozen recurrence at deployment is one the training
@@ -836,6 +885,16 @@ def main():
     cfg.use_state_head = _env_bool("KILOBOT_USE_STATE_HEAD", cfg.use_state_head)
     cfg.use_wall_head = _env_bool("KILOBOT_USE_WALL_HEAD", cfg.use_wall_head)
     cfg.use_oracle_head = _env_bool("KILOBOT_USE_ORACLE_HEAD", cfg.use_oracle_head)
+    cfg.oracle_head_form = os.environ.get("KILOBOT_ORACLE_HEAD_FORM", cfg.oracle_head_form)
+    # The oracle-form residual's two scales (pp_01: a clone with steering
+    # authority opens the differential half). warm_start_load refuses a
+    # checkpoint whose meta disagrees with them.
+    cfg.oracle_residual = _env_float("KILOBOT_ORACLE_RESIDUAL", cfg.oracle_residual)
+    cfg.oracle_residual_turn = _env_float("KILOBOT_ORACLE_RESIDUAL_TURN", cfg.oracle_residual_turn)
+    cfg.closed_form_mean_dist = _env_bool("KILOBOT_CLOSED_FORM_MEAN_DIST", cfg.closed_form_mean_dist)
+    cfg.fix_path_proprio = _env_bool("KILOBOT_FIX_PATH_PROPRIO", cfg.fix_path_proprio)
+    cfg.peak_obs_proprio = _env_bool("KILOBOT_PEAK_OBS_PROPRIO", cfg.peak_obs_proprio)
+    cfg.peak_servo = _env_bool("KILOBOT_PEAK_SERVO", cfg.peak_servo)
     cfg.use_steer_feature = _env_bool("KILOBOT_USE_STEER_FEATURE", cfg.use_steer_feature)
     # The reservoir persists next to whatever BC_OUT the run writes its actor
     # to, matching run_bc_monitored.py's own <out_dir>/bc_reservoir.pt.
@@ -856,7 +915,7 @@ def main():
     cfg.target_time_cost = _env_float("KILOBOT_TARGET_TIME_COST", cfg.target_time_cost)
     cfg.success_metric = _env("KILOBOT_SUCCESS_METRIC", cfg.success_metric)
     cfg.global_potential_sigma = _env_float("KILOBOT_GLOBAL_POTENTIAL_SIGMA", cfg.global_potential_sigma)
-    # The belief-error reward terms (docs/tuning.md, the transmission phase):
+    # The belief-error reward terms (docs/research/tuning.md, the transmission phase):
     # per-robot PBRS on own belief error, plus the belief band of the shared
     # arena potential -- the band that moves during localization, where a
     # helpful broadcast does its work and where the settled kernel alone is
@@ -876,10 +935,24 @@ def main():
     # override. Same default-preserving pattern as every flag above.
     cfg.belief_comms_learned = _env_bool("KILOBOT_BELIEF_COMMS_LEARNED",
                                          getattr(cfg, "belief_comms_learned", False))
-    # Phase-169 protocol knobs (docs/tuning.md): the receiver-side fusion and
+    cfg.msg_silent = _env_bool("KILOBOT_MSG_SILENT", cfg.msg_silent)
+    # Phase-169 protocol knobs (docs/research/tuning.md): the receiver-side fusion and
     # arrival-gate protection the stage-A diagnostics run behind. Same
     # default-preserving pattern as every flag above.
     cfg.tc_peer_zero = _env_bool("KILOBOT_TC_PEER_ZERO", getattr(cfg, "tc_peer_zero", False))
+    cfg.peer_fusion = _env("KILOBOT_PEER_FUSION", cfg.peer_fusion)
+    cfg.filter_heading_noise = _env_float("KILOBOT_FILTER_HEADING_NOISE", cfg.filter_heading_noise)
+    cfg.filter_pos_noise = _env_float("KILOBOT_FILTER_POS_NOISE", cfg.filter_pos_noise)
+    cfg.heading_fix = _env_bool("KILOBOT_HEADING_FIX", cfg.heading_fix)
+    cfg.heading_fix_conf = _env_float("KILOBOT_HEADING_FIX_CONF", cfg.heading_fix_conf)
+    cfg.heading_fix_min_leg = _env_float("KILOBOT_HEADING_FIX_MIN_LEG", cfg.heading_fix_min_leg)
+    cfg.heading_fix_max_deg = _env_float("KILOBOT_HEADING_FIX_MAX_DEG", cfg.heading_fix_max_deg)
+    cfg.heading_fix_ratio_tol = _env_float("KILOBOT_HEADING_FIX_RATIO_TOL", cfg.heading_fix_ratio_tol)
+    cfg.heading_fix_gain = _env_float("KILOBOT_HEADING_FIX_GAIN", cfg.heading_fix_gain)
+    cfg.peak_fix = _env_bool("KILOBOT_PEAK_FIX", cfg.peak_fix)
+    cfg.filter_mcl_rescue = _env_bool("KILOBOT_FILTER_MCL_RESCUE", cfg.filter_mcl_rescue)
+    cfg.peak_fix_turn_max = _env_float("KILOBOT_PEAK_FIX_TURN_MAX", cfg.peak_fix_turn_max)
+    cfg.peak_fix_align_max = _env_float("KILOBOT_PEAK_FIX_ALIGN_MAX", cfg.peak_fix_align_max)
     cfg.beacon_arrived_only = _env_bool("KILOBOT_BEACON_ARRIVED_ONLY",
                                         getattr(cfg, "beacon_arrived_only", False))
     cfg.peer_innovation_min = _env_float("KILOBOT_PEER_INNOVATION_MIN",
@@ -960,7 +1033,7 @@ def main():
     if cfg.learned_self_trust and not cfg.evidence_comms:
         raise SystemExit("KILOBOT_LEARNED_SELF_TRUST requires KILOBOT_EVIDENCE_COMMS: "
                          "slot 7 is a self-trust annotation only under the disclosure "
-                         "wire format (docs/t2b_design.md)")
+                         "wire format (docs/research/t2b_design.md)")
     # Append each robot's 11 belief_read values to the CRITIC's node inputs so
     # the value baseline can represent localization state -- REQUIRED for PPO
     # to baseline the belief-error reward terms properly, and missing here
@@ -1041,6 +1114,9 @@ def main():
     cfg.renewal_peer_comms = _env_bool("KILOBOT_RENEWAL_PEER_COMMS", cfg.renewal_peer_comms)
     cfg.renewal_peer_conf_min = _env_float("KILOBOT_RENEWAL_PEER_CONF_MIN", cfg.renewal_peer_conf_min)
     cfg.renewal_peer_gate = _env_float("KILOBOT_RENEWAL_PEER_GATE", cfg.renewal_peer_gate)
+    cfg.renewal_peer_send = _env("KILOBOT_RENEWAL_PEER_SEND", cfg.renewal_peer_send)
+    cfg.renewal_peer_fresh_ticks = _env_int("KILOBOT_RENEWAL_PEER_FRESH_TICKS", cfg.renewal_peer_fresh_ticks)
+    cfg.renewal_peer_calib_err = _env_float("KILOBOT_RENEWAL_PEER_CALIB_ERR", cfg.renewal_peer_calib_err)
     cfg.renewal_controller = _env("KILOBOT_RENEWAL_CONTROLLER", cfg.renewal_controller)
     cfg.renewal_tangent_offset_set = _env_float("KILOBOT_RENEWAL_TANGENT_OFFSET_SET", cfg.renewal_tangent_offset_set)
     cfg.renewal_tangent_inward = _env_float("KILOBOT_RENEWAL_TANGENT_INWARD", cfg.renewal_tangent_inward)
@@ -1090,6 +1166,32 @@ def main():
     cfg.renewal_renew_miss = _env_float("KILOBOT_RENEWAL_RENEW_MISS", cfg.renewal_renew_miss)
     cfg.renewal_max_renewals = _env_int("KILOBOT_RENEWAL_MAX_RENEWALS", cfg.renewal_max_renewals)
     cfg.renewal_cheat = _env("KILOBOT_RENEWAL_CHEAT", cfg.renewal_cheat)
+    cfg.renewal_comm_ceiling = _env("KILOBOT_RENEWAL_COMM_CEILING", cfg.renewal_comm_ceiling)
+    cfg.renewal_info_log = _env_bool("KILOBOT_RENEWAL_INFO_LOG", cfg.renewal_info_log)
+    cfg.credit_probe = _env_bool("KILOBOT_CREDIT_PROBE", cfg.credit_probe)
+    cfg.credit_probe_every = _env_int("KILOBOT_CREDIT_PROBE_EVERY", cfg.credit_probe_every)
+    cfg.peer_safety = _env("KILOBOT_PEER_SAFETY", cfg.peer_safety)
+    cfg.peer_safety_conf_max = _env_float("KILOBOT_PEER_SAFETY_CONF_MAX", cfg.peer_safety_conf_max)
+    cfg.peer_safety_shift_max_u = _env_float("KILOBOT_PEER_SAFETY_SHIFT_MAX_U", cfg.peer_safety_shift_max_u)
+    cfg.peer_safety_agree_ticks = _env_int("KILOBOT_PEER_SAFETY_AGREE_TICKS", cfg.peer_safety_agree_ticks)
+    cfg.peer_safety_bias_floor_u = _env_float("KILOBOT_PEER_SAFETY_BIAS_FLOOR_U", cfg.peer_safety_bias_floor_u)
+    cfg.peer_once_ticks = _env_int("KILOBOT_PEER_ONCE_TICKS", cfg.peer_once_ticks)
+    cfg.peer_once_deaf = _env_bool("KILOBOT_PEER_ONCE_DEAF", cfg.peer_once_deaf)
+    cfg.teacher_ckpt = _env("KILOBOT_TEACHER_CKPT", cfg.teacher_ckpt)
+    cfg.teacher_beta0 = _env_float("KILOBOT_TEACHER_BETA0", cfg.teacher_beta0)
+    cfg.teacher_anneal_iters = _env_int("KILOBOT_TEACHER_ANNEAL_ITERS", cfg.teacher_anneal_iters)
+    cfg.teacher_stop_weight = _env_float("KILOBOT_TEACHER_STOP_WEIGHT", cfg.teacher_stop_weight)
+    cfg.teacher_arrival_dist = _env_float("KILOBOT_TEACHER_ARRIVAL_DIST", cfg.teacher_arrival_dist)
+    cfg.teacher_arrival_mean_dist = _env_bool("KILOBOT_TEACHER_ARRIVAL_MEAN_DIST", cfg.teacher_arrival_mean_dist)
+    cfg.teacher_drive_p0 = _env_float("KILOBOT_TEACHER_DRIVE_P0", cfg.teacher_drive_p0)
+    cfg.teacher_drive_anneal_iters = _env_int("KILOBOT_TEACHER_DRIVE_ANNEAL_ITERS", cfg.teacher_drive_anneal_iters)
+    cfg.teacher_stop_pos_weight = _env_float("KILOBOT_TEACHER_STOP_POS_WEIGHT", cfg.teacher_stop_pos_weight)
+    cfg.teacher_seq = _env_bool("KILOBOT_TEACHER_SEQ", cfg.teacher_seq)
+    cfg.teacher_seq_chunk = _env_int("KILOBOT_TEACHER_SEQ_CHUNK", cfg.teacher_seq_chunk)
+    cfg.teacher_seq_batch = _env_int("KILOBOT_TEACHER_SEQ_BATCH", cfg.teacher_seq_batch)
+    cfg.teacher_seq_epochs = _env_int("KILOBOT_TEACHER_SEQ_EPOCHS", cfg.teacher_seq_epochs)
+    cfg.teacher_seq_lr = _env_float("KILOBOT_TEACHER_SEQ_LR", cfg.teacher_seq_lr)
+    cfg.teacher_ppo_from = _env_int("KILOBOT_TEACHER_PPO_FROM", cfg.teacher_ppo_from)
     cfg.renewal_commit_tick = _env_int("KILOBOT_RENEWAL_COMMIT_TICK", cfg.renewal_commit_tick)
     cfg.renewal_seek_timeout = _env_int("KILOBOT_RENEWAL_SEEK_TIMEOUT", cfg.renewal_seek_timeout)
     cfg.renewal_seek_escape_turn = _env_float("KILOBOT_RENEWAL_SEEK_ESCAPE_TURN", cfg.renewal_seek_escape_turn)
@@ -1152,6 +1254,7 @@ def main():
             warm_start_load(policy, INIT_ACTOR, cfg.device)
             apply_warm_start_message_policy(policy, cfg)
             print("warm-started actor from %s" % INIT_ACTOR)
+        apply_stop_init(policy, cfg)
         # The split-observation actor needs cfg._oracle_formation_pool for the
         # workers' target assignment (observation.py's KNOWN GAP). Built here,
         # in the parallel path, because this branch returns before the
@@ -1270,6 +1373,7 @@ def main():
             warm_start_load(policy, INIT_ACTOR, cfg.device)
             apply_warm_start_message_policy(policy, cfg)
             print("warm-started actor from %s" % INIT_ACTOR)
+        apply_stop_init(policy, cfg)
 
         if MODE == "bc":
             bc_train(trainer, policy, actor_opt, cfg, iterations, summary, BC_EPOCHS, BC_OUT, logger = logger, checkpoint_every = BC_CHECKPOINT_EVERY, teacher = BC_TEACHER)

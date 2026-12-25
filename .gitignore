@@ -76,3 +76,9 @@ kilobot-gnn.zip
 paper/
 .graphifyignore
 .opencode/
+# analysis/ keeps its computed outputs under version control, but not the per-script logs of run_all.sh
+!analysis/results/
+analysis/results/*.log
+
+# the cell bundle that analysis/get_cells.sh downloads
+analysis/cells/data/

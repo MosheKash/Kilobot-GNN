@@ -1154,7 +1154,7 @@ def main():
                 val_tape_smoothed[0] = smoothed
                 moved = probe.get("moved_fraction")
                 # A frozen actor can post an excellent imitation error while
-                # being useless -- docs/tuning.md has exactly that failure. The
+                # being useless -- docs/research/tuning.md has exactly that failure. The
                 # on-policy probe is meant to be a veto, not a tiebreak -- but
                 # it is inert against Unity (see val_probe.py), so `moved` is
                 # None and this currently reduces to the smoothed tape score.

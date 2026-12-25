@@ -1,0 +1,6 @@
+# Enough to recompute the paper's numbers and figures. Any recent PyTorch works, and the CPU build is enough.
+numpy
+scipy
+matplotlib
+tensorboard
+torch

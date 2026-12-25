@@ -37,7 +37,7 @@ def test_unseeded_respawns_differ():
     # comparing one pair: two spawns coinciding is improbable but not
     # impossible, and this test failing intermittently would be worse than
     # useless. (Measured separately, coincidences across separate PROCESSES are
-    # not improbable at all -- see the note in docs/code-overview.md.)
+    # not improbable at all -- see the note in docs/code.md.)
     worker = conftest.players().get(min_bots = 6, max_bots = 12)
     seen = [_xz(worker)]
     for _ in range(3):

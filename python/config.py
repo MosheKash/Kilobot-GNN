@@ -2,7 +2,7 @@
 
 Comments here say what a field does and what it must stay consistent with.
 For why a value is what it is -- the measurements, the failed alternatives, the
-bugs that motivated a flag -- see docs/code-history.md, which is indexed by
+bugs that motivated a flag -- see docs/research/code-history.md, which is indexed by
 field name.
 """
 
@@ -46,7 +46,7 @@ class Config:
     r_pack: float = 1.0
     pack_range: float = 0.20
 
-    # ─── RL fine-tune reward (docs/tuning.md phases 164-165) ─────────────────
+    # ─── RL fine-tune reward (docs/research/tuning.md phases 164-165) ─────────────────
     # Per-robot distance to its OWN assigned target point
     # (observation.ensure_target, python-side geometry -- NOT Unity's baked
     # distance field, which is 90-degree-rotated at the player's default
@@ -140,6 +140,11 @@ class Config:
     # random noise that would corrupt the clone's navigation input from
     # iteration 0). Pair with msg_log_std for quiet exploration.
     quiet_msg_head: bool = False
+    # Sparse beacon-readout start (with quiet_msg_head + msg_head_prop_input):
+    # added to the conf slot's (slot 2) pre-tanh bias, so a negative value
+    # means only the most confident robots clear the receivers' conf >= 0.85
+    # at iteration 0 (0.0 = the honest readout as before). R2's sparse arm.
+    msg_conf_bias: float = 0.0
     # Overwrite the loaded per-dimension log-std on the MESSAGE dimensions
     # only (motor dims keep the checkpoint's). 0.0 keeps the loaded value.
     # The clamp floor is KILOBOT_LOG_STD_MIN, so a value below it needs that
@@ -272,6 +277,10 @@ class Config:
     # conf 0 -> nothing is fused, so a warm-started run begins exactly at
     # the no-messaging behaviour and grows the protocol from there.
     belief_comms_learned: bool = False
+    # EVAL ONLY (E0's "silent" setting): zero every robot's broadcast content
+    # (slots 0-8) after all writers -- a checkpoint's message head evaluated
+    # with the channel off. Never in training (the buffer would hold the zeros).
+    msg_silent: bool = False
     # Floats 3-5 carry a committed robot's claimed navigation target (x, y,
     # valid) -- not its position, and not belief_comms's slots, so the two never
     # collide. On by default: it is the non-privileged replacement for occupancy
@@ -285,10 +294,39 @@ class Config:
     # only through its belief filter (add_peer_range) and never through the
     # motor trunk's Tc input -- the BC tapes' peer rows carried zeros in slots
     # 0-2, so any beacon content is a measured input-distribution shift the
-    # clone pays for (docs/tuning.md phase 168, driver D); this routes the
+    # clone pays for (docs/research/tuning.md phase 168, driver D); this routes the
     # channel around that shift entirely. The policy's own broadcasts are
     # unaffected: Tc is the RECEIVER's observation, not the sender's action.
     tc_peer_zero: bool = False
+    # How a robot's filter fuses peer claims (phase 176, owner: one rule across
+    # everything). "ring": the tick's single drawn reception, if a claim at or
+    # above PEER_CONF_MIN, as a confidence-scaled range ring behind an
+    # innovation gate (belief.peer_ring_fuse -- the rule every oracle uses).
+    # "legacy": the pre-176 belief_comms path (most confident row of the whole
+    # in-range database, 12u sigma floor).
+    filter_err_log: bool = False         # DIAGNOSTIC: print the actor filter true error (FILTER_ERR)
+    filter_pos_noise: float = 0.0        # shared filter position process noise per unit travel (phase 176 diagnostic)
+    filter_heading_noise: float = -1.0   # shared filter heading noise per tick; <0 = HEADING_NOISE_SCALE (phase 176)
+    # Displacement heading fix in the shared filter (phase 176, owner-approved
+    # 2026-10-22; belief.heading_fix_apply). Off by default = inert.
+    heading_fix: bool = False
+    heading_fix_conf: float = 0.8        # conf at both ends of a leg
+    heading_fix_min_leg: float = 30.0    # raw units, both the filter and the dead-reckoned leg
+    heading_fix_max_deg: float = 45.0    # larger corrections are rejected
+    heading_fix_ratio_tol: float = 0.3   # |filter leg / dead-reckoned leg - 1| (contact guard)
+    heading_fix_gain: float = 1.0
+    # Shared wall-seed peak heading fix (phase 176, owner-approved 2026-10-22;
+    # peak_fix.py). Thresholds otherwise the renewal oracle's renewal_* ones.
+    peak_fix: bool = True               # default since phase 176 (owner-approved shared fix)
+    # The shared filter's augmented-MCL rescue (belief.inject_random_particles,
+    # driven by fit_ema). The renewal oracle's own filter runs without it.
+    # Off since phase 176: it re-scattered the cloud under slip (actor conf>0.4
+    # on 4.6% of robot-ticks vs the oracle's 18%; data/experiments/
+    # phase176_heading_fix). True = the pre-176 filter.
+    filter_mcl_rescue: bool = False
+    peak_fix_turn_max: float = 0.5       # rad of turning allowed inside a segment
+    peak_fix_align_max: float = 0.6      # rad: segment heading within this of the wall tangent
+    peer_fusion: str = "ring"
     # The honest-beacon override writes slots 0-2 only when the robot's own
     # arrival latch has fired (or fires this tick); moving robots stay silent.
     # Settled robots make accurate (~settle-radius) landmark beacons that do
@@ -375,7 +413,7 @@ class Config:
     # the row pool; fuses nothing; writes nothing to the wire.
     encounter_probe: bool = False
     # ---- The evidence-sharing channel (the measured redesign; see
-    # evidence.py's docstring for the full design and docs/tuning.md for the
+    # evidence.py's docstring for the full design and docs/research/tuning.md for the
     # Gate 1/2 measurements behind every choice). Master switch. Implies the
     # honest beacon writer under the anchored-conf sender gate and REPLACES
     # single-ring argmax fusion with the claim store + belief.add_peer_fix
@@ -442,7 +480,7 @@ class Config:
     # start a trained veto from a new bias). Default +2.0 = the T1 writer
     # (P(veto) ~ 4e-4 at the msg std); the t2ax exploration run used +0.5.
     veto_init: float = 2.0
-    # T2b (docs/t2b_design.md): the policy's message slot 7 carries a graded
+    # T2b (docs/research/t2b_design.md): the policy's message slot 7 carries a graded
     # self-trust annotation for its OWN claim. Receiver-side, one-sided:
     # multiplier = 1 + min(0, t) -- non-negative samples are exact no-ops
     # (no amplification, and a legacy writer's zeroed slot reads as full
@@ -461,7 +499,7 @@ class Config:
     # against the receiver's own evidence; on a tick with no direct
     # measurement, floor_peer_only_spread keeps spread above 0.1, so conf
     # cannot reach the arrival gate's 0.4 bar on peer claims alone. Measured
-    # motivation (docs/tuning.md phase 169): single-ring fusion costs a flat
+    # motivation (docs/research/tuning.md phase 169): single-ring fusion costs a flat
     # ~-0.10 settled regardless of gating, because a spread cloud cannot vet
     # one ring and the fused cloud collapses onto an arbitrary point of it.
     peer_fix: bool = False
@@ -504,6 +542,38 @@ class Config:
 
     # ─── returns / ppo ───────────────────────────────────────────────────────
     gamma: float = 0.99
+    # docs/research/credit_assignment_design.md (phase 176, owner-approved): the
+    # reception-attributed information credit (observation._credit_info; u of
+    # the receiver's true error removed, per credited unit), its per-reception
+    # clip (u), and the split surrogate that scores the message dims on it.
+    # Pair with gamma 0.9995 (KILOBOT_GAMMA) -- the ~2000-tick horizon.
+    info_reward: float = 0.0
+    info_reward_clip: float = 5.0
+    # the info credit's scoring rule: "loglik" (owner, 2026-10-22: change in
+    # log p(true position | receiver cloud), nats, belief.cloud_loglik) or
+    # "mean_err" (the original: change in the cloud mean's true error, u).
+    # info_reward_clip clips either, in its own units.
+    info_credit: str = "loglik"
+    split_advantage: bool = False
+    # Gate-3 diagnostics (phase 176, AGENT2), both off by default:
+    # msg_grad_shards K > 1 logs MSG_GRAD_SNR -- the message-bias gradient's
+    # mean and standard error over K disjoint arena shards (ppo._msg_grad_snr);
+    # msg_dump_dir writes every split update's message decisions to an npz.
+    msg_grad_shards: int = 0
+    msg_dump_dir: str = ""
+    # The message advantage's baseline (design 3b): "batch" = the batch mean
+    # (the original), "xfit" = a per-state MLP on [Tc, prop, h_prev],
+    # cross-fitted over msg_baseline_folds arena folds (ppo._msg_baseline_xfit).
+    msg_baseline: str = "batch"
+    msg_baseline_folds: int = 4
+    msg_baseline_steps: int = 400
+    # Known-answer gate (AGENT2, a2_04): pre-tanh offsets added to head_msg.bias
+    # after the warm-start message init, to start the message head deliberately
+    # OFF the honest optimum -- slot 0 (x claim; +0.19 ~ +10u at the mean claim)
+    # and slot 2 (conf; negative = under the PEER_CONF_MIN fusion gate). The test
+    # is whether the credit gradient points back. 0.0 = off.
+    msg_bias_offset_x: float = 0.0
+    msg_bias_offset_conf: float = 0.0
     gae_lambda: float = 0.95
     clip: float = 0.2
     entropy_coef: float = 0.01
@@ -586,7 +656,7 @@ class Config:
     # long as the actual spawn heading physically matches belief.KNOWN_START_HEADING
     # everywhere this runs -- it is a setup convention, not a per-tick readout.
     oracle_known_start_heading: bool = False
-    # One observation event per tick (docs/tuning.md phase 162). A Kilobot has
+    # One observation event per tick (docs/research/tuning.md phase 162). A Kilobot has
     # one IR receiver, so the tick has ONE ground-truth event; historically the
     # BC capture drew it twice -- the actor pipeline's draw (which becomes the
     # tape's stored tc) and a second, wall-only draw inside simple_oracle (which
@@ -635,6 +705,14 @@ class Config:
     renewal_peer_comms: bool = False
     renewal_peer_conf_min: float = 0.85   # sender gate (and receiver floor) on the beacon's conf
     renewal_peer_gate: float = 0.1        # innovation gate: fraction of own particles within 2 sigma
+    renewal_peer_send: str = "arrived"    # who beacons: "arrived" (phase 175), "random" (diagnostic), or "fresh" (heard a wall
+                                          # within renewal_peer_fresh_ticks, travelling; phase 176)
+    renewal_peer_fresh_ticks: int = 200
+    # DIAGNOSTIC ONLY -- reads true pose (E2, the calibration ceiling): with
+    # renewal_peer_send "calibrated" (any robot) / "calibrated_arrived", a
+    # sender beacons its believed position at conf 0.95 only while its true
+    # error is under this many u
+    renewal_peer_calib_err: float = 3.0
     renewal_controller: str = "tangent"
     renewal_tangent_offset_set: float = 5.5  # tangent mode's setpoint offset (u): where tangent
                                              # following naturally rides, clear of the wall gap
@@ -711,6 +789,15 @@ class Config:
     # DIAGNOSTIC ONLY -- reads true pose: "heading" / "full" hand a navigating
     # robot its true heading / heading+position (an information upper bound)
     renewal_cheat: str = "off"
+    # DIAGNOSTIC ONLY -- the communication ceiling (next-steps item 1): every
+    # robot broadcasts its TRUE position (read from Unity) through the normal
+    # single-receiver draw; "pos" fuses each heard claim as an ungated range
+    # ring, "pos_heading" also fixes heading from consecutive fixed positions.
+    # How much of the information gap local messages could close at all.
+    renewal_comm_ceiling: str = "off"
+    # DIAGNOSTIC ONLY -- reads true pose: log each fused peer/landmark/ceiling
+    # reception's counterfactual gain (receiver's true error without minus with)
+    renewal_info_log: bool = False
     renewal_commit_tick: int = 10 ** 9    # past this tick, unfinished robots head for their point on
                                           # their best estimate and stop (no seeking, no renewals)
     # seek timeout: pinned against parked peers, odometry lies (no collision
@@ -849,6 +936,19 @@ class Config:
     # Worth pairing with bc_motor_skip_arrived, where the gate is the only thing
     # that stops a robot.
     arrived_release_threshold: float = 0.0
+    # RL trains the stop decision (T2, phase 178). Without this nothing in RL
+    # trains head_arrived -- only BC's BCE does; PPO's log-prob covers the
+    # Gaussian message/motor dims only and the gate is a deterministic
+    # threshold, so a from-scratch arrived head keeps its random weights
+    # (R3: stopped 0 in every cell). On: every STOCHASTIC decision samples
+    # hold ~ Bernoulli(sigmoid(arrived_logit)), non-terminal (hold = motor 0
+    # until the next decision), and that sample's log-prob joins the PPO
+    # action log-prob. Deterministic decisions (the harness) keep the latch
+    # gate above unchanged. Not wired for split_advantage.
+    stop_sampled: bool = False
+    # Initial head_arrived bias (pre-sigmoid), applied after the actor is
+    # built or warm-started; 0.0 leaves the init alone. -2.0 -> p(hold) ~ 0.12.
+    arrived_bias_init: float = 0.0
     # Deploy the oracle's OWN arrival rule, computed closed-form from the
     # actor's observation, instead of the learned arrived head gate. The learned
     # head is accurate on the tape's distribution (0.99 recall at 0.95) but
@@ -885,7 +985,7 @@ class Config:
     # robot only on STRONG REPUDIATION: its own belief confidence below
     # release_repudiate_conf AND believed target distance beyond
     # release_repudiate_dist; otherwise it stays parked whatever the head
-    # says. Measured reasons this rule and not others (docs/tuning.md):
+    # says. Measured reasons this rule and not others (docs/research/tuning.md):
     # 59% of wrong-stopped robots no longer satisfied the gate at final
     # (S1b: conf median 0.20 vs 0.80 for settled-right) -- parked on a latch
     # their own belief would refuse; but plain closed-form re-testing
@@ -936,7 +1036,7 @@ class Config:
     # A two-output head fitted by MSE reproduces the common mode and misses the
     # differential by 0.0895 rms, R^2 = -109 on HELD-OUT ORACLE DATA, worsening
     # monotonically across every run of phases 156-159 while the headline MSE
-    # improved. See docs/tuning.md phase 160.
+    # improved. See docs/research/tuning.md phase 160.
     use_oracle_head: bool = False
     # Magnitude of the learned residual added to that mixture, in motor units.
     # Nonzero so the closed form is a prior rather than a cage: `navigating` in
@@ -953,6 +1053,25 @@ class Config:
     # knob is kept because that sweep is the evidence, not because a nonzero
     # value is useful; head_motor's second output is inert while it is 0.
     oracle_residual_turn: float = 0.0
+    # Which teacher's closed forms the oracle-form head composes: "simple"
+    # (simple_oracle, the original) or "renewal" (renewal_oracle: seek steers to
+    # the nearest wall point by belief, no wall-following conf slowdown, the
+    # near-target navigate slowdown). Adds no parameters; changes the deployed
+    # forward pass, so it is stored in checkpoint meta. AGENT1, phase 176+.
+    oracle_head_form: str = "simple"
+    # The closed-form arrival gate's distance: False = the target triple's
+    # per-particle mean distance (the original); True = the distance from the
+    # filter's mean estimate (that distance times the bearing resultant), which
+    # is renewal_oracle's own arrival test and is not floored by the cloud's
+    # radius. AGENT1, phase 176+.
+    closed_form_mean_dist: bool = False
+    # One extra actor input (owner-approved 2026-10-23, option A of AGENT1's
+    # decision item): the path travelled since the shared peak fix's last
+    # heading correction (spawn counts as one), /100u, clamped at 2, appended
+    # as the LAST prop column. renewal_oracle leaves the wall only within ~64u
+    # of its own heading fix; this makes that condition observable. Needs
+    # peak_fix on; changes the actor's input width (+1).
+    fix_path_proprio: bool = False
     # Feed the motor head the wall-gated alignment with the wall tangent --
     # sin/cos of (tangent - heading), mixed over the wall head's own posterior.
     # Requires use_wall_head. Costs 4 parameters and changes the deployed
@@ -974,3 +1093,100 @@ class Config:
     # deployed actor whose turn overruns the refractory from re-anchoring
     # mid-turn and spinning indefinitely.
     turn_anchor_latch: bool = True
+
+    # ─── peak observables (owner-approved 2026-10-25, AGENT1) ────────────────
+    # Two extra actor inputs from the shared peak tracker (peak_fix.py), the same
+    # non-privileged wall-seed receptions as the peak fix: the latest seed peak's
+    # offset from the seed line (/10u; 0 = no valid peak on the side heard now)
+    # and the path's angle off the wall now (rad, > 0 = away). Appended LAST,
+    # after fix_path_proprio. Observables, not a controller: RL's plain motor can
+    # use or ignore them. Needs peak_fix on; widens the actor's input by 2.
+    peak_obs_proprio: bool = False
+    # The clone's oracle-form wall slot only (oracle_head_form = "renewal"):
+    # steer with renewal_oracle's tangent-mode offset servo on those two columns
+    # instead of the bare tangent. Without peak_obs_proprio the columns are still
+    # computed but cut before the network, so an existing clone can be tried
+    # with the servo without a refit.
+    peak_servo: bool = False
+    # DIAGNOSTIC ONLY -- reads true pose (phase 178, EVAL V1/V2; credit_probe.py):
+    # log every robot-sender reception with the receiver's cloud before and
+    # after the shared fusion (true error, conf, log-lik, P(err<r)), plus every
+    # robot's filter state each credit_probe_every ticks. The harness writes
+    # OUT.probe.npz. Draws nothing: a probed cell is bit-identical.
+    credit_probe: bool = False
+    credit_probe_every: int = 20
+    # Receiver-safety variants of the shared fusion rule (phase 178, EVAL V3;
+    # belief.peer_ring_fuse). "off" is the phase-176 rule. Adopting any other
+    # value as a default changes every comparator (owner decision):
+    #   "skip_confident": never fuse into a cloud with conf >= peer_safety_conf_max
+    #   "cap_shift":      a reception moves the cloud mean at most peer_safety_shift_max_u
+    #   "two_agree":      fuse only when a second claim, from another sender within
+    #                     peer_safety_agree_ticks, agrees with the held one (joint ring fix)
+    #   "bias_floor", "ci": see below
+    peer_safety: str = "off"
+    peer_safety_conf_max: float = 0.4
+    peer_safety_shift_max_u: float = 2.0
+    peer_safety_agree_ticks: int = 60
+    # Two more peer_safety variants (phase 179): "bias_floor": ring sigma -> sqrt(sigma^2 + sigma_b^2), sigma_b =
+    # peer_safety_bias_floor_u (u; 4.5 = ev_07's median honest-claim error); "ci": covariance-intersection-style fusion.
+    peer_safety_bias_floor_u: float = 4.5
+    # Listen-once (phase 181, default off): after a receiver fuses a claim from a sender it ignores that sender's
+    # later claims. 0 = off, -1 = for the rest of the run, N > 0 = for N ticks. peer_once_deaf also hides the
+    # ignored message's content from the network (strength stays, as when a silent robot is heard).
+    peer_once_ticks: int = 0
+    peer_once_deaf: bool = False
+    # Teacher-guided RL (phase 179). A frozen teacher actor
+    # labels the student's OWN decisions during collection: each worker loads it
+    # once, rolls the teacher's GRU along every robot's decision stream (its own
+    # hidden state, reset with the arena), and stores the teacher's motor
+    # pre-activation and its arrival decision in the decision record. The PPO
+    # update then adds beta(it) * [motor NLL of the teacher's pre-activation
+    # under the student's Gaussian + teacher_stop_weight * BCE of head_arrived
+    # toward the teacher's arrival]. beta(it) = teacher_beta0 * max(0, 1 -
+    # it / teacher_anneal_iters): linear to 0, then pure PPO. The teacher reads
+    # only the actor's own inputs (tc, prop), so the playing field is even.
+    # "" (the default) is off: nothing is loaded, recorded or added.
+    # The architecture comes from the checkpoint's meta (checkpoint.py).
+    teacher_ckpt: str = ""
+    teacher_beta0: float = 1.0
+    # 0 = two thirds of the run's iteration count (the pre-registered default)
+    teacher_anneal_iters: int = 0
+    teacher_stop_weight: float = 1.0
+    # The teacher's arrival decision: D3's deployed closed form
+    # (kilobot_gnn.closed_form_arrived; ev_03 cell.sh --closed-form-dist 0.015,
+    # closed_form_mean_dist=1), evaluated on the decision's prop, non-latched.
+    teacher_arrival_dist: float = 0.015
+    teacher_arrival_mean_dist: bool = True
+    # Teacher-driven collection (K1 rerun, 2026-10-28; teacher.drive_mask). On
+    # the first K1 run the teacher labelled only the states the student reached,
+    # and the student never reached arrival (0-0.6% of its decisions vs 10% of
+    # D3's), so the stop was taught "never" (rl_05_kick/README.md). With p0 > 0,
+    # each robot is drawn once per episode with probability p(it) = p0 * max(0,
+    # 1 - it / horizon) to EXECUTE the teacher's motor and arrival for the
+    # episode. Those decisions are flagged: PPO's surrogate skips them, the
+    # teacher loss uses all. 0 (the default) = off. Needs teacher_ckpt and
+    # stop_sampled.
+    teacher_drive_p0: float = 0.0
+    # 0 = teacher_anneal_iters' horizon (itself 0 = 2/3 of the run)
+    teacher_drive_anneal_iters: int = 0
+    # this iteration's p, set by the run loops (not an env knob)
+    teacher_drive_p: float = 0.0
+    # pos_weight of the stop BCE (positives are rare even on D3's own states); 1 = unweighted
+    teacher_stop_pos_weight: float = 1.0
+    # The teacher loss trained through time (teacher.seq_imitation): after the
+    # PPO epochs, the student is rolled along each robot's decision sequence
+    # from its stored state and the actor optimizer steps on the teacher loss
+    # every teacher_seq_chunk decisions (TBPTT). Replaces the per-decision
+    # teacher term in the PPO minibatches. Off by default.
+    teacher_seq: bool = False
+    teacher_seq_chunk: int = 32
+    teacher_seq_batch: int = 64
+    teacher_seq_epochs: int = 1
+    # The sequence teacher pass's own learning rate (its own Adam over the
+    # actor); 0 = share the PPO actor optimizer. Lets PPO run at a fine-tune
+    # lr (T3m: 1e-5) while imitation trains at a BC one.
+    teacher_seq_lr: float = 0.0
+    # The PPO actor step starts at this iteration; before it the update is a
+    # DAgger phase (the teacher loss alone moves the actor; the critic still
+    # trains). 0 = from the start.
+    teacher_ppo_from: int = 0

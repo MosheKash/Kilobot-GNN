@@ -1,7 +1,7 @@
 """The evidence-sharing channel (config.evidence_comms): machinery for the
 redesigned message semantics.
 
-Design (docs/tuning.md, the evidence-sharing proposal; Gates 1-2 measured):
+Design (docs/research/tuning.md, the evidence-sharing proposal; Gates 1-2 measured):
 
   Writers   slots 0-2 stay the honest beacon under the anchored-conf sender
             gate (beacon_anchored_min_conf -- the pool Gate 1 measured at 57%

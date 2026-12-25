@@ -27,7 +27,9 @@ import sys
 
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+PYDIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(PYDIR)
+sys.path.insert(0, PYDIR)
 
 from kilobot_gnn import PROP_CONF_POS, PROP_SIN_T, PROP_COS_T
 from bc_offline import load_tape, forward_chunk
@@ -259,9 +261,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     if args.weights is None:
-        args.weights = "/home/moshe/Projects/Kilobot-GNN/results/bc_v2/run_o3/actor_best.pt"
+        args.weights = os.path.join(ROOT, "results", "bc_v2", "run_o3", "actor_best.pt")
     if args.tape is None:
-        args.tape = "/home/moshe/Projects/Kilobot-GNN/results/bc_v2/tape_val.pt"
+        args.tape = os.path.join(ROOT, "results", "bc_v2", "tape_val.pt")
 
     device = torch.device(args.device)
 

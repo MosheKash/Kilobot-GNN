@@ -1,4 +1,4 @@
-"""Tests for the curated TensorBoard view (docs/tuning.md phase 166).
+"""Tests for the curated TensorBoard view (docs/research/tuning.md phase 166).
 
 merge_stats/build_stats return the FULL stats dict (RunSummary and the sweep
 consume it); tb_view is the TensorBoard-only projection. The contract:

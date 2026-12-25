@@ -110,6 +110,11 @@ def build_parser():
                     help = "with --belief-comms, let the policy's own message head supply the "
                            "beacon content instead of actor_io's honest-position override "
                            "(config.py's belief_comms_learned)")
+    ap.add_argument("--msg-silent", action = "store_true",
+                    help = "E0's silent setting (config.py's msg_silent): every robot broadcasts zero "
+                           "content in slots 0-8, after all writers. With the defaults the message "
+                           "head's own output is broadcast (the learned setting); --belief-comms "
+                           "replaces slots 0-2 with the honest beacon (the honest setting)")
     ap.add_argument("--tc-peer-zero", action = "store_true",
                     help = "zero a peer row's message content (slots 0-8) in the actor's Tc, "
                            "keeping only strength (config.py's tc_peer_zero): the beacon then "
@@ -228,7 +233,7 @@ def build_parser():
                     help = "T2: the policy's message slot 6 becomes a broadcast veto (sample "
                            "< 0 silences the whole row); requires --evidence-comms")
     ap.add_argument("--learned-self-trust", action = "store_true",
-                    help = "T2b (docs/t2b_design.md): the policy's slot-7 graded self-trust "
+                    help = "T2b (docs/research/t2b_design.md): the policy's slot-7 graded self-trust "
                            "annotation demotes its own claim at the receiver's claim store "
                            "(one-sided: 1 + min(0, t)); requires --evidence-comms")
     ap.add_argument("--swarm-rng", type = int, default = 500)
@@ -288,7 +293,13 @@ def build_parser():
                            "coverage/stopped/settled console numbers as the headless run. Use "
                            "--time-scale 1 (the default here) to watch in real time; a single "
                            "--instances 1 arena is what you want for an eyeball check. This is "
-                           "the numeric + visual counterpart to scripts/watch_actor.sh")
+                           "the numeric + visual counterpart to scripts/watch_actor.sh. Launches "
+                           "the HEADED player ($KILOBOT_BUILD_PATH, else ../Builds/headed/Kilobot.x86_64): "
+                           "the default build is a server build with no renderer. Also colours robots "
+                           "by driver state (cfg.oracle_send_visual_state, unless set by --cfg). "
+                           "Purely visual: the scored numbers are the headless run's")
+    ap.add_argument("--show-radius", action = "store_true",
+                    help = "with --headed: draw each robot's IR communication radius")
     ap.add_argument("--time-scale", type = float, default = None,
                     help = "Unity engine time_scale. Default: 1 when --headed (real-time viewing), "
                            "else 20 for headless speed")
@@ -374,6 +385,7 @@ def main(argv = None):
     msg_head_prop_input = bool(meta.get("msg_head_prop_input", False))
     oracle_residual = float(meta.get("oracle_residual", 0.05))
     oracle_residual_turn = float(meta.get("oracle_residual_turn", 0.0))
+    oracle_head_form = str(meta.get("oracle_head_form", "simple"))
     if blob is not None:
         sd = blob["policy"] if "policy" in blob else blob.get("actor", {})
         # a full checkpoint's policy state_dict prefixes actor keys with
@@ -387,7 +399,7 @@ def main(argv = None):
         if _has("head_wall.weight"):
             use_wall_head = True
         if _has("up1.weight"):
-            from kilobot_gnn import SPLIT_TC_SIZE, SPLIT_ODOM_SIZE, HOMING_PROP_SIZE
+            from kilobot_gnn import SPLIT_TC_SIZE, SPLIT_ODOM_SIZE, HOMING_PROP_SIZE, FIX_PATH_SIZE, PEAK_OBS_SIZE
             up_key = "actor.up1.weight" if ("actor.up1.weight" in sd) else "up1.weight"
             up_in = int(sd[up_key].shape[1])
             # The raw-width inference the first version used
@@ -397,6 +409,12 @@ def main(argv = None):
             # base, +2 (turn anchor), +3 (homing), +5 (both). Anything else
             # is a loud refusal, not a silent misbuild.
             base = SPLIT_TC_SIZE + SPLIT_ODOM_SIZE
+            # +1 = fix_path_proprio, appended last; from meta (a width alone is
+            # ambiguous against no other block, but meta always records it)
+            width_fix_path = bool(meta.get("fix_path_proprio", False))
+            up_in = up_in - (FIX_PATH_SIZE if width_fix_path else 0)
+            # +2 = peak_obs_proprio, after fix_path; from meta likewise
+            up_in = up_in - (PEAK_OBS_SIZE if bool(meta.get("peak_obs_proprio", False)) else 0)
             if up_in not in (base, base + 2, base + HOMING_PROP_SIZE,
                              base + 2 + HOMING_PROP_SIZE):
                 raise SystemExit("up1 input width %d is not a valid split-actor "
@@ -430,6 +448,7 @@ def main(argv = None):
     cfg.belief_comms = bool(args.belief_comms)
     cfg.belief_comms_learned = bool(args.belief_comms_learned)
     cfg.tc_peer_zero = bool(args.tc_peer_zero)
+    cfg.msg_silent = bool(args.msg_silent)
     cfg.beacon_arrived_only = bool(args.beacon_arrived_only)
     cfg.peer_innovation_min = float(args.peer_innovation_min)
     cfg.peer_conf_min = float(getattr(args, "peer_conf_min", 0.85))
@@ -444,7 +463,7 @@ def main(argv = None):
         # protocols used, and its receiver path replaces theirs.
         if bool(args.hop_comms) or bool(args.recv_gate):
             raise SystemExit("evidence_comms is incompatible with hop_comms/recv_gate: "
-                             "both measured out (docs/tuning.md phase 170) and their slot "
+                             "both measured out (docs/research/tuning.md phase 170) and their slot "
                              "usage collides with the disclosure/veto slots")
         if args.homing_proprio and not args.weights:
             raise SystemExit("--homing-proprio changes the actor's input width; a matching "
@@ -475,6 +494,10 @@ def main(argv = None):
     # authoritative and cannot lie about the architecture it is loading.
     cfg.homing_proprio = bool(args.homing_proprio) if args.homing_proprio else \
         (width_homing if width_homing else bool(meta.get("homing_proprio", False)))
+    cfg.fix_path_proprio = bool(meta.get("fix_path_proprio", False))
+    # peak_servo may also be switched on by --cfg for a clone fitted without it
+    cfg.peak_obs_proprio = bool(meta.get("peak_obs_proprio", False))
+    cfg.peak_servo = bool(meta.get("peak_servo", False))
     cfg.learned_veto = bool(args.learned_veto) and cfg.evidence_comms
     cfg.learned_self_trust = bool(args.learned_self_trust) and cfg.evidence_comms
     if cfg.evidence_comms:
@@ -495,6 +518,7 @@ def main(argv = None):
     cfg.motion_noise = float(args.motion_noise)
     cfg.renewal_heading_noise = float(args.heading_noise)
     cfg.oracle_debug_wall_log = bool(args.debug_wall_log)
+    cfg_overrides = set()
     for kv in args.cfg:
         key, _, val = kv.partition("=")
         if not hasattr(cfg, key):
@@ -509,6 +533,7 @@ def main(argv = None):
         else:
             parsed = val
         setattr(cfg, key, parsed)
+        cfg_overrides.add(key)
         print("cfg override: %s = %r" % (key, parsed), flush = True)
     os.environ["KILOBOT_SLIP_SIGMA_BIAS"] = repr(cfg.slip_sigma_bias)
     os.environ["KILOBOT_SLIP_SIGMA_TICK"] = repr(cfg.slip_sigma_tick)
@@ -535,12 +560,21 @@ def main(argv = None):
     cfg.msg_head_prop_input = msg_head_prop_input
     cfg.oracle_residual = oracle_residual
     cfg.oracle_residual_turn = oracle_residual_turn
+    cfg.oracle_head_form = oracle_head_form
     cfg.split_activation = activation
     # Widths are recovered from the checkpoint's own tensors, so anything
     # trained with --gru-hidden loads instead of failing on a shape mismatch.
     if blob is not None:
         from kilobot_gnn import widths_from_state_dict
-        for _k, _v in widths_from_state_dict(blob["actor"] if "actor" in blob else blob).items():
+        # a trainer ckpt.pt keeps the actor inside "policy" under "actor." keys;
+        # reading only "actor" left its widths at the defaults (GRU 59 vs 58).
+        if "actor" in blob:
+            _sd = blob["actor"]
+        elif "policy" in blob:
+            _sd = {k[len("actor."):]: v for k, v in blob["policy"].items() if k.startswith("actor.")}
+        else:
+            _sd = blob
+        for _k, _v in widths_from_state_dict(_sd).items():
             setattr(cfg, "split_" + _k, _v)
     cfg.arrived_confidence_threshold = args.arrived_threshold
     cfg.arrived_release_threshold = args.arrived_release_threshold
@@ -556,7 +590,8 @@ def main(argv = None):
     cfg.oracle_wall_seed_position = args.wall_seed_position
     # matches run_bc_monitored.build_train_cfg, which is what every tape and
     # every trained checkpoint's observations were scaled by
-    cfg.split_prop_time_scale = 0.058
+    if "split_prop_time_scale" not in cfg_overrides:
+        cfg.split_prop_time_scale = 0.058
 
     torch.manual_seed(args.seed)
     encoder = load_encoder(args.encoder, args.device, expected_dim = Z)
@@ -578,16 +613,29 @@ def main(argv = None):
     # baking, in the environment the player inherited at start-up.
     os.environ["KILOBOT_BAKE_ROTATION_STEPS"] = str(int(args.bake_rotation_steps))
     time_scale = args.time_scale if args.time_scale is not None else (1.0 if args.headed else 20.0)
+    build_path = None
     if args.headed:
-        print("HEADED: showing a live Unity window; time_scale=%.1f (Ctrl+C to stop)" % time_scale,
-              flush = True)
+        # The default Builds/Kilobot.x86_64 is a server build with no rendering
+        # pipeline, so no_graphics=False alone opens no window.
+        build_path = os.environ.get("KILOBOT_BUILD_PATH") or os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "..", "Builds", "headed", "Kilobot.x86_64")
+        if not os.path.isfile(build_path):
+            raise SystemExit("--headed needs a headed (non-server) player at %s; build one "
+                             "(docs/development.md) or set KILOBOT_BUILD_PATH" % build_path)
+        if "oracle_send_visual_state" not in cfg_overrides:
+            cfg.oracle_send_visual_state = True
+        print("HEADED: showing a live Unity window (%s); time_scale=%.1f (Ctrl+C to stop)"
+              % (os.path.abspath(build_path), time_scale), flush = True)
     envs, workers = [], []
     for i in range(args.instances):
         unity_env.set_player_env(formations = args.formations, heartbeat_ticks = cfg.heartbeat_ticks,
                                  seed_layout = cfg.seed_layout, num_arenas = args.arenas,
                                  min_bots = args.min_bots, max_bots = args.max_bots,
-                                 swarm_rng = args.swarm_rng + i)
+                                 swarm_rng = args.swarm_rng + i,
+                                 show_radius = bool(args.show_radius) if args.headed else None)
         w, env = unity_env.make_unity_worker(worker_id = i, num_arenas = args.arenas,
+                                             build_path = build_path,
                                              no_graphics = not args.headed, base_port = args.base_port,
                                              time_scale = time_scale)
         workers.append(w)
@@ -730,6 +778,14 @@ def main(argv = None):
         else:
             print("encounter probe: %d robots recorded, none ever lost" % n_r, flush = True)
     os.makedirs(os.path.dirname(os.path.abspath(args.out)) or ".", exist_ok = True)
+    if getattr(cfg, "credit_probe", False):
+        # --cfg credit_probe=1 (phase 178 V1/V2): OUT.json[.part] -> OUT.probe.npz
+        import credit_probe
+        base = args.out[:-len(".part")] if args.out.endswith(".part") else args.out
+        base = base[:-len(".json")] if base.endswith(".json") else base
+        ne, nt = credit_probe.dump(workers, base + ".probe.npz")
+        blob["credit_probe"] = {"path": base + ".probe.npz", "events": ne, "traj": nt}
+        print("credit probe: %d receptions, %d state rows -> %s.probe.npz" % (ne, nt, base), flush = True)
     with open(args.out, "w") as f:
         json.dump(blob, f)
     last = samples[-1]
@@ -892,5 +948,27 @@ def _final_state(trainer, workers, cfg, formation_pool, image_names = None):
     return out
 
 
+def _hard_exit():
+    import psutil
+    for child in psutil.Process().children(recursive = True):
+        try:
+            child.kill()
+        except psutil.Error:
+            pass
+    os._exit(1)
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException:
+        # An error after the players launched (e.g. a checkpoint that fails to
+        # load) used to leave the process hanging for over an hour at exit with
+        # Unity still up. A daemon timer keeps running through atexit's
+        # env.close(): if shutdown has not finished in 60 s, kill the players
+        # and exit non-zero.
+        import threading
+        _t = threading.Timer(60.0, _hard_exit)
+        _t.daemon = True
+        _t.start()
+        raise

@@ -14,7 +14,7 @@ Two consumers, at different granularities:
                      split_track_* anchor trackers accumulate
 
 The sign of omega here decides whether the belief filter's whole particle cloud
-drifts, since every particle shares this formula. See docs/code-history.md.
+drifts, since every particle shares this formula. See docs/research/code-history.md.
 """
 
 import torch
@@ -46,7 +46,7 @@ def dead_reckon(last_motor, steps, cum_dist, max_speed, wheelbase, dt, scale, ti
     # turnRate=(left-right)*turnSpeed formula. Getting this sign wrong gives
     # every particle the same heading-drift bias, so the cloud stays tightly
     # clustered -- confident -- while walking away from the truth.
-    # See docs/code-history.md.
+    # See docs/research/code-history.md.
     omega = (vR - vL) / wheelbase
     t = steps.to(v.dtype) * dt
     path = v * t          # arc length; identical for the polygon, being the sum of its segments

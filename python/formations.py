@@ -82,7 +82,7 @@ class Formation:
         # CW step compose to nothing, leaving only the row-flip baseline above,
         # which matches ImageLibrary.BakeImage. This orientation has been got
         # wrong more than once -- verify algebraically AND numerically before
-        # changing it. See docs/code-history.md.
+        # changing it. See docs/research/code-history.md.
         self.points = np.stack([nx, nz], axis = 1) * HALF_EXTENT
 
     def dist_dir(self, pos):

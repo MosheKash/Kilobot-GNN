@@ -110,7 +110,7 @@ def test_three_seed_cluster_still_fully_collapses_with_wall_obs_present_but_zero
 
 def test_belief_update_still_fuses_two_simultaneous_wall_axes_if_given_them():
     # belief_update's own fusion math is unchanged by the phase-10 fix (see
-    # docs/tuning.md) and still correctly handles a wall_obs with two
+    # docs/research/tuning.md) and still correctly handles a wall_obs with two
     # simultaneously-nonzero sides if handed one directly, as this test does --
     # useful generality to keep, and worth a regression test on its own. But
     # the real pipeline can no longer produce that input: sample_split_event

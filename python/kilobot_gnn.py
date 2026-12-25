@@ -11,6 +11,7 @@ format or the checkpoint format, so they are not free to edit.
 Dead-reckoning math lives in kinematics.py, not here.
 """
 
+import math
 import os
 import torch
 import torch.nn as nn
@@ -297,6 +298,24 @@ TURN_ANCHOR_SIZE = 2
 # columns dark (zeros) and the warm-start loader must tolerate the width
 # change.
 HOMING_PROP_SIZE = 3
+# config.py's fix_path_proprio: path since the shared peak fix's last heading
+# correction, appended after every other optional prop block (owner-approved
+# 2026-10-23, AGENT1).
+FIX_PATH_SIZE = 1
+# config.py's peak_obs_proprio: the shared peak tracker's latest seed-peak
+# offset and the path angle off the wall (observation.PEAK_OBS_COLS), appended
+# after fix_path (owner-approved 2026-10-25, AGENT1).
+PEAK_OBS_SIZE = 2
+# config.py's peak_servo -- the clone's oracle-form wall slot only:
+# renewal_oracle's tangent-mode offset servo, with its config defaults
+# (renewal_tangent_offset_set, renewal_conv_len, renewal_alpha_cmd_max,
+# renewal_pivot_max, renewal_tangent_inward) and observation's column scaling.
+SERVO_OFFSET_SET = 5.5
+SERVO_CONV_LEN = 16.0
+SERVO_ALPHA_CMD_MAX = 0.35
+SERVO_ROT_MAX = 0.785
+SERVO_INWARD = 0.07
+SERVO_OFFSET_UNIT = 10.0
 SPLIT_UPSCALE_HIDDEN = 40
 # MUST stay in sync with config.py's split_gru_hidden. Two constants for one
 # concept: this is what SplitObservationActor() uses when constructed with no
@@ -315,7 +334,7 @@ N_WALLS = 4
 
 # The hidden activation used at up1 and head1. ReLU was the only option for a
 # long time and is what every pre-2026-08 checkpoint was trained with; it is
-# also what produced the dying-unit collapse of docs/tuning.md phase 154, where
+# also what produced the dying-unit collapse of docs/research/tuning.md phase 154, where
 # 13 of head1's 40 outputs were exactly zero for all 28392 decisions measured --
 # permanently, since a ReLU whose pre-activation is negative everywhere has zero
 # gradient as well as zero output. head_hidden is 40 wide because of the 24KB
@@ -336,7 +355,7 @@ PROP_COS_H = 8 + 3
 # measured relative to its own heading -- which is exactly the (cross, dot)
 # pair simple_oracle._steer takes in `navigating`. Nothing here is a new input:
 # every one of these is already in the observation every checkpoint was trained
-# on. See docs/tuning.md phase 160.
+# on. See docs/research/tuning.md phase 160.
 PROP_CONF_POS = 8 + 4
 PROP_SIN_T = 8 + BELIEF_FEATURES + 0
 PROP_COS_T = 8 + BELIEF_FEATURES + 1
@@ -357,6 +376,12 @@ ORACLE_TURN_MOTOR = (0.9, 0.15)
 ORACLE_SLOWDOWN_LO = 0.5 * LOCALIZED_CONF_THRESHOLD
 ORACLE_SLOWDOWN_HI = LOCALIZED_CONF_THRESHOLD
 ORACLE_SLOWDOWN_MIN = 0.15
+# renewal_oracle's navigate slowdown (renewal_near_dist 10u, normalized; floor 0.3)
+# and belief_read's position columns, for oracle_form = "renewal".
+RENEWAL_NEAR_DIST = 0.1
+RENEWAL_NEAR_MIN_SCALE = 0.3
+PROP_POS_X = 8 + 0
+PROP_POS_Y = 8 + 1
 # squash_action maps a pre-activation u to 0.5*(tanh(u)+1), which reaches 0 and
 # 1 only at -+inf. The oracle-form head composes its command in MOTOR space and
 # inverts the squash, so it needs a bound strictly inside [0, 1]; atanh of
@@ -376,8 +401,16 @@ ORACLE_MOTOR_EPS = 1e-3
 # 0.95, per run_o3's val log) but under-fires on the deployment localisation
 # shift, and a closed form cannot drift. This is the single source for the
 # actor's stop at deployment (`use_closed_form_arrived` in config.py).
-def closed_form_arrived(prop_b, tau_v, localized_conf = LOCALIZED_CONF_THRESHOLD):
+def closed_form_arrived(prop_b, tau_v, localized_conf = LOCALIZED_CONF_THRESHOLD, mean_dist = False):
     dist = prop_b[..., PROP_DIST_T]
+    if mean_dist:
+        # config.py's closed_form_mean_dist: the distance from the filter's MEAN
+        # estimate, which is what renewal_oracle's own arrival tests. The target
+        # triple's distance is the per-particle mean distance, which cannot fall
+        # below the cloud's radius; times the bearing resultant it is the length
+        # of the mean particle-to-target vector to within ~0.2u near the target
+        # (measured on a1_01's oracle-driven trace).
+        dist = dist * (prop_b[..., PROP_SIN_T] ** 2 + prop_b[..., PROP_COS_T] ** 2).sqrt()
     conf = prop_b[..., PROP_CONF_POS]
     # sin_t/cos_t are zeroed together when a robot has no assigned target
     # (observation.gather_split_state zeroes the target triple when ensure_target
@@ -414,7 +447,8 @@ class SplitObservationActor(nn.Module):
                  recurrent = True, activation = "relu", use_state_head = False,
                  use_wall_head = False, use_steer_feature = False, use_oracle_head = False,
                  oracle_residual = 0.05, oracle_residual_turn = 0.0,
-                 msg_head_prop_input = False, homing_proprio = False):
+                 msg_head_prop_input = False, homing_proprio = False, oracle_form = "simple",
+                 fix_path_proprio = False, peak_obs_proprio = False, peak_servo = False):
         super().__init__()
         # Kept under the name `relu` because split_forward_batch, every
         # checkpoint's key layout, and the ablation tooling all already refer to
@@ -426,7 +460,15 @@ class SplitObservationActor(nn.Module):
         self.tanh = nn.Hardtanh()
         up_in = (SPLIT_TC_SIZE + SPLIT_ODOM_SIZE
                  + (TURN_ANCHOR_SIZE if use_turn_anchor else 0)
-                 + (HOMING_PROP_SIZE if homing_proprio else 0))
+                 + (HOMING_PROP_SIZE if homing_proprio else 0)
+                 + (FIX_PATH_SIZE if fix_path_proprio else 0)
+                 + (PEAK_OBS_SIZE if peak_obs_proprio else 0))
+        self.fix_path_proprio = bool(fix_path_proprio)
+        # peak_obs_proprio: the network reads the two peak columns. peak_servo:
+        # the oracle-form wall slot steers by them; without peak_obs_proprio
+        # they are present in prop but stripped before the network (_net_prop)
+        self.peak_obs_proprio = bool(peak_obs_proprio)
+        self.peak_servo = bool(peak_servo)
         self.up1 = nn.Linear(up_in, upscale_hidden)
         self.up2 = nn.Linear(upscale_hidden, upscale_hidden)
         self.recurrent = bool(recurrent)
@@ -504,6 +546,9 @@ class SplitObservationActor(nn.Module):
         self.use_oracle_head = bool(use_oracle_head)
         self.oracle_residual = float(oracle_residual)
         self.oracle_residual_turn = float(oracle_residual_turn)
+        # which teacher's closed forms the oracle-form head composes (config.py's
+        # oracle_head_form); no parameters, but the deployed forward differs
+        self.oracle_form = str(oracle_form or "simple")
         if self.use_oracle_head and (self.head_state is None or self.head_wall is None):
             raise ValueError("use_oracle_head needs use_state_head and use_wall_head: the "
                              "mixture weights ARE those two heads' posteriors")
@@ -565,7 +610,7 @@ def _oracle_steer(cross, dot):
 def oracle_form_motor(actor, g, prop_b):
     """The motor command as a soft mixture over the teacher's own five commands.
 
-    Measured, and this is the whole reason the head exists (docs/tuning.md phase
+    Measured, and this is the whole reason the head exists (docs/research/tuning.md phase
     160): the wheel pair the oracle emits is dominated by its COMMON mode, which
     is nearly constant, while everything that decides where a robot ends up lives
     in the DIFFERENTIAL, whose spread during wall_following is 0.0093 in the
@@ -617,13 +662,38 @@ def oracle_form_motor(actor, g, prop_b):
     cross_w = (pw * cand_sin).sum(dim = -1)
     dot_w = (pw * cand_cos).sum(dim = -1)
     lw, rw = _oracle_steer(cross_w, dot_w)
-    # wall_following's approach slowdown, from the same conf_pos the oracle
-    # thresholds. Scales both wheels, so it moves the command without touching
-    # the steering angle it encodes.
-    conf = prop_b[..., PROP_CONF_POS]
-    frac = ((conf - ORACLE_SLOWDOWN_LO) / (ORACLE_SLOWDOWN_HI - ORACLE_SLOWDOWN_LO)).clamp(0.0, 1.0)
-    scale = 1.0 - frac * (1.0 - ORACLE_SLOWDOWN_MIN)
-    lw, rw = lw * scale, rw * scale
+    renewal = getattr(actor, "oracle_form", "simple") == "renewal"
+    if renewal and getattr(actor, "peak_servo", False):
+        # config.py's peak_servo: renewal_oracle's tangent-mode wall steering
+        # instead of the bare tangent. At each seed peak the oracle sets a heading
+        # goal that converges to SERVO_OFFSET_SET off the seed line,
+        # goal = heading + clamp(-sigma * (a* - alpha)), a* = clamp(atan((set -
+        # offset) / conv_len)); between peaks it steers to that goal. With
+        # alpha_now = alpha - sigma * (turn since the peak) -- prop's second peak
+        # column -- that is goal - heading = -sigma * (a* - alpha_now) now. The
+        # tangent form travels clockwise (wall on the left), sigma = +1. With no
+        # valid peak (offset column 0: none yet, a corner, or the side went
+        # quiet) the oracle aims SERVO_INWARD into the wall along the tangent.
+        off = prop_b[..., -2] * SERVO_OFFSET_UNIT
+        alpha_now = prop_b[..., -1]
+        a_star = torch.atan2(SERVO_OFFSET_SET - off, torch.full_like(off, SERVO_CONV_LEN)) \
+            .clamp(-SERVO_ALPHA_CMD_MAX, SERVO_ALPHA_CMD_MAX)
+        rel = (alpha_now - a_star).clamp(-SERVO_ROT_MAX, SERVO_ROT_MAX)
+        ci, si = math.cos(SERVO_INWARD), math.sin(SERVO_INWARD)
+        valid = off > 0
+        lw, rw = _oracle_steer(torch.where(valid, torch.sin(rel), cross_w * ci + dot_w * si),
+                               torch.where(valid, torch.cos(rel), dot_w * ci - cross_w * si))
+    if not renewal:
+        # wall_following's approach slowdown, from the same conf_pos the oracle
+        # thresholds. Scales both wheels, so it moves the command without touching
+        # the steering angle it encodes. (renewal_oracle slows only once its
+        # private wall side and heading anchor also hold, which the observation
+        # cannot see: on its tape the actor is confident on 15% of wall rows
+        # where the teacher still drives at full speed, so its form omits this.)
+        conf = prop_b[..., PROP_CONF_POS]
+        frac = ((conf - ORACLE_SLOWDOWN_LO) / (ORACLE_SLOWDOWN_HI - ORACLE_SLOWDOWN_LO)).clamp(0.0, 1.0)
+        scale = 1.0 - frac * (1.0 - ORACLE_SLOWDOWN_MIN)
+        lw, rw = lw * scale, rw * scale
     # navigating: belief_read averages sin/cos of the bearing over particles, so
     # the pair is a mean resultant whose length reports particle disagreement.
     # Normalising recovers the unit direction the oracle's own steering uses.
@@ -633,8 +703,29 @@ def oracle_form_motor(actor, g, prop_b):
     ln, rn = _oracle_steer(sin_t / rt, cos_t / rt)
     one = torch.ones_like(sin_h)
     zero = torch.zeros_like(sin_h)
-    cmd_l = torch.stack([one, one * ORACLE_TURN_MOTOR[0], lw, ln, zero], dim = -1)
-    cmd_r = torch.stack([one, one * ORACLE_TURN_MOTOR[1], rw, rn, zero], dim = -1)
+    ls, rs = one, one
+    if renewal:
+        # renewal_oracle's navigate slows inside RENEWAL_NEAR_DIST of the target
+        # (scale max(0.3, d / near)), and its seek_wall steers to the nearest
+        # boundary point of the believed position (renewal_oracle.nearest_wall_point:
+        # north, south, east, west on ties) instead of driving straight.
+        d_t = prop_b[..., PROP_DIST_T]
+        near = torch.where(d_t >= RENEWAL_NEAR_DIST, one,
+                           (d_t / RENEWAL_NEAR_DIST).clamp(min = RENEWAL_NEAR_MIN_SCALE))
+        ln, rn = ln * near, rn * near
+        mx, my = prop_b[..., PROP_POS_X], prop_b[..., PROP_POS_Y]
+        gap = torch.stack([1.0 - my, my + 1.0, 1.0 - mx, mx + 1.0], dim = -1)
+        k = gap.argmin(dim = -1)
+        gx = torch.tensor([0.0, 0.0, 1.0, -1.0], device = prop_b.device, dtype = prop_b.dtype)[k]
+        gy = torch.tensor([1.0, -1.0, 0.0, 0.0], device = prop_b.device, dtype = prop_b.dtype)[k]
+        ls, rs = _oracle_steer(cos_h * gy - sin_h * gx, cos_h * gx + sin_h * gy)
+    # renewal form: the arrived slot keeps navigating -- the stop is the
+    # closed-form arrival gate's alone. A spurious `arrived` posterior otherwise
+    # parks a robot without latching it (a1_03: 18 of 41 robots, some at a
+    # believed 25u from their target).
+    al, ar = (ln, rn) if renewal else (zero, zero)
+    cmd_l = torch.stack([ls, one * ORACLE_TURN_MOTOR[0], lw, ln, al], dim = -1)
+    cmd_r = torch.stack([rs, one * ORACLE_TURN_MOTOR[1], rw, rn, ar], dim = -1)
     motor = torch.stack([(ps * cmd_l).sum(dim = -1), (ps * cmd_r).sum(dim = -1)], dim = -1)
     # The residual, read as (common, differential) rather than (left, right).
     # Measured on the first run of this head: a residual free to move the two
@@ -702,13 +793,21 @@ def split_motor_from_head(actor, g, prop_b):
     return actor.head_motor(g)
 
 
+def _net_prop(actor, prop_b):
+    """prop as the network sees it: peak_servo without peak_obs_proprio carries
+    the two peak columns for the wall formula only, so they are cut here."""
+    if getattr(actor, "peak_servo", False) and not getattr(actor, "peak_obs_proprio", False):
+        return prop_b[..., :-PEAK_OBS_SIZE]
+    return prop_b
+
+
 def _split_trunk(actor, tc_b, prop_b, h_prev):
     # The shared trunk of split_forward_batch: everything up to and including
     # head1's activation g. Factored out so split_forward_batch and the
     # message head's own supervised path (message_mean_headonly) run
     # bit-identical trunk math -- the supervised beacon must see exactly the
     # g the deployed forward sees, or the prior and the policy disagree.
-    x = actor.relu(actor.up1(torch.cat([tc_b, prop_b], dim = 1)))
+    x = actor.relu(actor.up1(torch.cat([tc_b, _net_prop(actor, prop_b)], dim = 1)))
     x = actor.tanh(actor.up2(x))
     h_new = actor.gru(x, h_prev)
     g = actor.relu(actor.head1(h_new))
@@ -720,7 +819,7 @@ def split_forward_batch(actor, tc_b, prop_b, h_prev):
     # relative target bearing/distance inside prop_b replaces what the image
     # branch could have taught the actor about where to go.
     g, h_new = _split_trunk(actor, tc_b, prop_b, h_prev)
-    msg_in = torch.cat([g, prop_b], dim = 1) if getattr(actor, "msg_head_prop_input", False) else g
+    msg_in = torch.cat([g, _net_prop(actor, prop_b)], dim = 1) if getattr(actor, "msg_head_prop_input", False) else g
     out_msg = actor.head_msg(msg_in)
     motor_pre = split_motor_from_head(actor, g, prop_b)
     actor._motor_preact = motor_pre.detach()
@@ -750,7 +849,7 @@ def message_mean_headonly(actor, tc_b, prop_b, h_prev):
     """
     with torch.no_grad():
         g, _ = _split_trunk(actor, tc_b, prop_b, h_prev)
-    msg_in = torch.cat([g, prop_b], dim = 1) if getattr(actor, "msg_head_prop_input", False) else g
+    msg_in = torch.cat([g, _net_prop(actor, prop_b)], dim = 1) if getattr(actor, "msg_head_prop_input", False) else g
     return actor.head_msg(msg_in)
 
 
@@ -886,7 +985,11 @@ def build_actor(cfg):
                                      oracle_residual = getattr(cfg, "oracle_residual", 0.05),
                                      oracle_residual_turn = getattr(cfg, "oracle_residual_turn", 0.0),
                                      msg_head_prop_input = getattr(cfg, "msg_head_prop_input", False),
-                                     homing_proprio = getattr(cfg, "homing_proprio", False))
+                                     homing_proprio = getattr(cfg, "homing_proprio", False),
+                                     oracle_form = getattr(cfg, "oracle_head_form", "simple"),
+                                     fix_path_proprio = getattr(cfg, "fix_path_proprio", False),
+                                     peak_obs_proprio = getattr(cfg, "peak_obs_proprio", False),
+                                     peak_servo = getattr(cfg, "peak_servo", False))
     extra = len(priv_cols(cfg.actor_priv_mode))
     if actor_type == "gru":
         return RecurrentActor(extra = extra, hidden = cfg.gru_hidden)

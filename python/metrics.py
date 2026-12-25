@@ -96,6 +96,12 @@ class Logger:
         sps = stats.get("time/steps_per_sec", float("nan"))
         print("iter %d step %d | %s %.3f succ %.2f r_step %.4f%s%s%s | pol %.4f val %.4f ent %.3f kl %.4f ev %.2f%s | %.0f sps"
               % (it, step, label, main, succ, rs, stop, accs, berrs, pol, val, ent, kl, ev, mgs + stds, sps))
+        # config.teacher_ckpt (teacher.py): the teacher loss's own curve
+        if "teacher/beta" in stats:
+            print("  teacher: beta %.3f nll %.4f bce %.4f mae %.4f stop_rate %.4f p_pos %.3f p_neg %.3f driven %.3f"
+                  % (stats["teacher/beta"], stats["teacher/motor_nll"], stats["teacher/stop_bce"],
+                     stats["teacher/motor_mae"], stats["teacher/stop_rate"], stats["teacher/p_stop_on_pos"],
+                     stats["teacher/p_stop_on_neg"], stats.get("teacher/driven_frac", 0.0)))
 
     def close(self):
         if self.writer is not None:
@@ -141,6 +147,10 @@ def rollout_stats(payload):
         ai = payload.get("acc_income_sum", 0.0)
         if ai != 0.0:
             stats["reward/accuracy_income_mean"] = ai / payload["reward_count"]
+        ic = payload.get("info_reward_count", 0)
+        if ic > 0:
+            stats["reward/info_reward_per_credit"] = payload.get("info_reward_sum", 0.0) / ic
+            stats["reward/info_reward_credits"] = float(ic)
         tc = payload.get("time_cost_sum", 0.0)
         if tc != 0.0:
             stats["reward/time_cost_mean"] = tc / payload["reward_count"]
@@ -204,7 +214,7 @@ def aggregate_payloads(payloads):
            "belief_shaping_sum": 0.0, "belief_err_sum": 0.0, "belief_err_count": 0,
            "overclaim_sum": 0.0,
            "stop_bonus_count": 0, "stop_bonus_missed": 0,
-           "acc_income_sum": 0.0, "time_cost_sum": 0.0,
+           "acc_income_sum": 0.0, "time_cost_sum": 0.0, "info_reward_sum": 0.0, "info_reward_count": 0,
            "belief_conf_bonus_sum": 0.0, "shaping_sum": 0.0,
            "conf_pos_sum": 0.0, "conf_x_sum": 0.0, "conf_y_sum": 0.0,
            "localized_count": 0, "belief_count": 0,
@@ -235,6 +245,8 @@ def aggregate_payloads(payloads):
         agg["stop_bonus_missed"] = agg["stop_bonus_missed"] + p.get("stop_bonus_missed", 0)
         agg["acc_income_sum"] = agg["acc_income_sum"] + p.get("acc_income_sum", 0.0)
         agg["time_cost_sum"] = agg["time_cost_sum"] + p.get("time_cost_sum", 0.0)
+        agg["info_reward_sum"] = agg["info_reward_sum"] + p.get("info_reward_sum", 0.0)
+        agg["info_reward_count"] = agg["info_reward_count"] + p.get("info_reward_count", 0)
         agg["belief_conf_bonus_sum"] = agg["belief_conf_bonus_sum"] + p.get("belief_conf_bonus_sum", 0.0)
         agg["shaping_sum"] = agg["shaping_sum"] + p.get("shaping_sum", 0.0)
         agg["conf_pos_sum"] = agg["conf_pos_sum"] + p.get("conf_pos_sum", 0.0)
@@ -378,6 +390,9 @@ def merge_stats(ppo_logs, timing, rollout_metrics):
              "time/snapshots_sec": timing["snapshots_sec"],
              "time/act_sec": timing["act_sec"]}
     stats.update(rollout_metrics)
+    for key, v in ppo_logs.items():
+        if key.startswith("teacher_"):     # config.teacher_ckpt's curve (teacher.py)
+            stats["teacher/" + key[len("teacher_"):]] = v
     return stats
 
 

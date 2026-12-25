@@ -26,7 +26,7 @@ mkdir -p "$OUT/comms" "$OUT/control"
 # The systemd --user environment has no conda activation: name the env's
 # interpreter explicitly (a bare `python` here resolves to the base env and
 # dies on `import numpy` before any training starts).
-PY=/home/moshe/miniconda3/envs/kilobot-gnn/bin/python
+PY="${PYTHON:-python}"
 # Allocator hygiene for the learner (host RAM only; cannot change learning results):
 # glibc arena ratchet was measured as the main consumer of the learner's 7-8G RSS.
 export MALLOC_ARENA_MAX=2

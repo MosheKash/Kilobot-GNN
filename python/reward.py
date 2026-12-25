@@ -133,7 +133,7 @@ def settled_potential(dists, valid, sigma):
     # exact tick a robot crosses the bar, so a sender whose message improves
     # a neighbour from 12 to 6 units would earn nothing. The kernel has
     # gradient at every distance, which is what gives broadcast actions a
-    # usable learning signal (docs/tuning.md phase 165).
+    # usable learning signal (docs/research/tuning.md phase 165).
     if not bool(valid.any()):
         return 0.0
     k = target_kernel(dists[valid], sigma)
@@ -263,7 +263,7 @@ def arena_potential(dists, valid_t, errs, valid_e, cfg):
 def assigned_target_dists(worker, k, node, cfg):
     """Per-robot normalized distance to its OWN assigned target point.
 
-    The RL fine-tune's reward geometry (docs/tuning.md phase 164): what the
+    The RL fine-tune's reward geometry (docs/research/tuning.md phase 164): what the
     settle metric scores is distance to the point observation.ensure_target
     assigned this robot, so that is what the reward should shape. Resolved
     through the same shared ensure_target cache the actor's target-relative

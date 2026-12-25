@@ -160,7 +160,7 @@ def stats(d, mse, states):
             # error of a given size is far more damaging here than an
             # independent one -- driving the ORACLE with a persistent bias of
             # 0.10 drops its stopped fraction from 0.99 to 0.40, while i.i.d.
-            # noise of 0.12 leaves it at 0.98 (docs/tuning.md phase 159).
+            # noise of 0.12 leaves it at 0.98 (docs/research/tuning.md phase 159).
             seq = d[m, 3].astype(np.int64)
             u, inv = np.unique(seq, return_inverse = True)
             cnt = np.bincount(inv, minlength = len(u))

@@ -47,7 +47,7 @@ LOG_STD_MAX = float(os.environ.get("KILOBOT_LOG_STD_MAX", 0.0))
 # dim's value signal reaches its own sender only through the receivers' shared
 # potential -- diluted ~1/m and delayed -- so with the global ceiling the
 # message dims' std can climb to 1.0 and the receivers' Tc input degenerates
-# into uniform noise (docs/tuning.md phase 166). Defaults to LOG_STD_MAX, so
+# into uniform noise (docs/research/tuning.md phase 166). Defaults to LOG_STD_MAX, so
 # nothing changes unless set (e.g. -2.3 -> std 0.1).
 MSG_LOG_STD_MAX = float(os.environ.get("KILOBOT_MSG_LOG_STD_MAX", LOG_STD_MAX))
 
@@ -156,6 +156,21 @@ class GaussianPolicy(nn.Module):
         log_prob = dist.log_prob(u).sum(dim = 1) - squash_log_det(u)
         return u, env_action, log_prob, h_new
 
+    def evaluate_batch_split_heads(self, tc_b, prop_b, h_prev, action_b):
+        """Per-head log-probabilities (message dims, motor dims) of the same
+        factorized density evaluate_batch_split sums: the Gaussian and the
+        squash correction are both per-dimension, so lp_msg + lp_motor equals
+        that joint log_prob exactly. For the split advantage
+        (docs/research/credit_assignment_design.md 3b)."""
+        mean, _ = split_forward_batch(self.actor, tc_b, prop_b, h_prev)
+        dist = torch.distributions.Normal(mean, self._std())
+        lp = dist.log_prob(action_b)
+        corr = 2.0 * (math.log(2.0) - action_b - F.softplus(-2.0 * action_b))
+        lp_msg = (lp[:, :MESSAGE_SIZE] - corr[:, :MESSAGE_SIZE]).sum(dim = 1)
+        lp_motor = (lp[:, MESSAGE_SIZE:] - corr[:, MESSAGE_SIZE:]).sum(dim = 1) - MOTOR_SIZE * math.log(0.5)
+        entropy = dist.entropy().sum(dim = 1)
+        return lp_msg, lp_motor, entropy, mean
+
     def evaluate_batch_split(self, tc_b, prop_b, h_prev, action_b):
         mean, _ = split_forward_batch(self.actor, tc_b, prop_b, h_prev)
         std = self._std()
@@ -163,6 +178,6 @@ class GaussianPolicy(nn.Module):
         log_prob = dist.log_prob(action_b).sum(dim = 1) - squash_log_det(action_b)
         entropy = dist.entropy().sum(dim = 1)
         # mean returned alongside so ppo's auxiliary message supervision can
-        # target the policy's own broadcast content (docs/tuning.md, the
+        # target the policy's own broadcast content (docs/research/tuning.md, the
         # transmission phase); no other caller uses it.
         return log_prob, entropy, mean

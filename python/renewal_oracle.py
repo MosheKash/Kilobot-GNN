@@ -9,7 +9,7 @@ reuses only simple_oracle's already-verified constants and helpers
 (WALL_TANGENT, TURN_MOTOR, _steer, _true_pose) by import, never by copy.
 The design is drawn in docs/figures/renewal_oracle_v2_flow.tex.
 
-Why it exists (docs/tuning.md phases 174-175): with exact dead reckoning a
+Why it exists (docs/research/tuning.md phases 174-175): with exact dead reckoning a
 robot anchors once at a corner and is accurate forever, so information
 never goes stale. The amendment makes true odometry noisy (wheel slip,
 MotionNoise.cs). Under slip the old oracle's states break in measured ways
@@ -102,9 +102,11 @@ import torch
 from belief import (belief_init, belief_predict, belief_read, belief_conf,
                     KNOWN_START_HEADING, ARENA_HALF, BELIEF_PARTICLES, SEED_SIZE,
                     WALL_SIZE, WALL_AXIS, WALL_VAL, WALL_SPACING, _Update, _matched_generator,
-                    _range_from_strength)
+                    _range_from_strength, peer_ring_fuse)
 from kilobot_gnn import MOTOR_SIZE, MESSAGE_SIZE
 from kinematics import split_tick_motion
+from belief import cloud_loglik, LL_BW_U
+from peak_fix import PEAK_WINDOW, peak_step, segment_angle, in_wall_gap, consistent_correction
 from actor_io import ensure_target, sample_split_event
 from simple_oracle import (WALL_NAMES, WALL_TANGENT, TURN_MOTOR, TURN_TARGET_RAD, _true_pose,
                            APPROACH_SLOWDOWN_MIN_SCALE, _steer)
@@ -115,10 +117,6 @@ from simple_oracle import (WALL_NAMES, WALL_TANGENT, TURN_MOTOR, TURN_TARGET_RAD
 CW_NEXT = {"north": "east", "east": "south", "south": "west", "west": "north"}
 CCW_NEXT = {v: k for k, v in CW_NEXT.items()}
 
-# Physical wall-seed geometry (SwarmManager.cs WALL_SPACING): one seed per
-# this many units along every wall, so a window of exactly this much path
-# parallel to a wall contains exactly one seed passage.
-PEAK_WINDOW = 8.0
 
 # The physical box a robot's centre can occupy (normalized): the wall sits at
 # ARENA_HALF and a robot's centre stops ~2.1u short of it (measured 97.9 in
@@ -144,6 +142,7 @@ _ALONG = torch.arange(-ARENA_HALF, ARENA_HALF + 0.01, WALL_SPACING) / ARENA_HALF
 # slot 2 conf 1.0, slot 8 = 1 (the landmark flag).
 LANDMARK_POS = np.array([[-45.0, 45.0], [45.0, 45.0], [-45.0, -45.0], [45.0, -45.0]])
 LANDMARK_FLAG_SLOT = 8
+CEILING_FLAG = -1.0    # slot-8 marker of a renewal_comm_ceiling true-position broadcast (diagnostic; slots are clamped to [-1, 1])
 
 SIGMA_LEFT = 1      # wall on the robot's left  -> clockwise travel
 SIGMA_RIGHT = -1    # wall on the robot's right -> counter-clockwise travel
@@ -207,44 +206,8 @@ def approach_motor(trend, sigma, inner):
     return arc_motor(sigma == SIGMA_LEFT, inner), "far_arc"
 
 
-def peak_step(det, path, d, heading, margin, min_gap, extra = None):
-    """Online seed-pass detector over the followed side's distance samples.
-
-    det: {"min": (path, d, heading) or None, "last_peak_path": float or None},
-    mutated in place. The running minimum becomes a peak once d has climbed
-    `margin` above it (the robot has just passed a seed) and it lies at
-    least `min_gap` of path past the previous peak (one peak per seed).
-    Returns the peak (path, offset, heading, extra) or None. offset is the
-    closest approach to that seed, i.e. the perpendicular offset from the
-    seed line; extra is whatever the caller attached to that sample (the
-    oracle attaches its cloud's along-wall mean, so seed counting measures
-    between closest approaches, not between detections -- detection lags the
-    minimum by a variable amount of path).
-    """
-    m = det["min"]
-    if m is None or d < m[1]:
-        det["min"] = (path, d, heading, extra)
-        return None
-    if d - m[1] >= margin:
-        det["min"] = (path, d, heading, extra)
-        lp = det["last_peak_path"]
-        if lp is None or m[0] - lp >= min_gap:
-            det["last_peak_path"] = m[0]
-            return m
-    return None
 
 
-def segment_angle(prev_peak, peak):
-    """The straight segment's angle off the wall tangent between two
-    consecutive peaks, from GEOMETRY: seeds are PEAK_WINDOW apart along the
-    wall, so the along-wall advance is PEAK_WINDOW * dk, dk = seeds passed
-    (odometric path / PEAK_WINDOW, rounded, >= 1 -- covers missed peaks;
-    odometry only has to be right to the nearest seed, so slip and
-    wall-pushing cannot corrupt the angle). alpha > 0: drifting away from
-    the wall. Returns (alpha, dk)."""
-    dpath = peak[0] - prev_peak[0]
-    dk = max(1, int(round(dpath / PEAK_WINDOW)))
-    return math.atan2(peak[1] - prev_peak[1], PEAK_WINDOW * dk), dk
 
 
 def pivot_command(alpha, offset, offset_set, conv_len, alpha_cmd_max, pivot_max, sigma):
@@ -278,12 +241,6 @@ def approach_angle(ctrl, min_samples = 4, min_span = 2.0):
     return math.asin(max(-1.0, min(1.0, b)))
 
 
-def in_wall_gap(offset, gap_lo, gap_hi):
-    """The physical wall is a hard constraint 5u outside the seed line and a
-    robot's centre stops ~2.1u short of it, so a robot pushed against it
-    reads a peak offset in a narrow window around ~2.9u (measured
-    2.75-2.95 in phase 175's traces)."""
-    return gap_lo <= offset <= gap_hi
 
 
 def pressed_against_wall(offsets, gap_lo, gap_hi, flat_tol = 0.12):
@@ -322,20 +279,6 @@ def blend_gain(prior_sigma, corrs, meas_floor):
     return gain, math.sqrt(pv * mv / (pv + mv))
 
 
-def consistent_correction(corrs, spread_max):
-    """The mean of the per-segment heading corrections if they agree within
-    spread_max (rad), else None. Each segment's correction is the offset
-    between the dead-reckoned frame and the geometric one, so on a clean
-    wall pass they are all the same number up to measurement noise; a
-    disagreement means a contaminated segment (a peer blocking receptions,
-    a pivot inside the segment, the outer side of the seed line)."""
-    if not corrs:
-        return None
-    c0 = corrs[0]
-    rel = [_wrap(c - c0) for c in corrs]
-    if max(rel) - min(rel) > spread_max:
-        return None
-    return _wrap(c0 + sum(rel) / len(rel))
 
 
 def wall_point_log_w(p, w, d_meas, seed_xy, vis, sigma, outer_penalty = 2.0):
@@ -458,41 +401,74 @@ class WheelBiasEstimator:
         return math.pi * (self.b[0] * left - self.b[1] * right)
 
 
-def peer_ring_update(p, peer_xy, peer_conf, d_meas, use, generator, gate_frac, jitter):
-    """Fuse one arrived peer's beacon as a range landmark (oracle-private).
+def peer_ring_update(p, peer_xy, peer_conf, d_meas, use, generator, gate_frac, jitter, safety=None):
+    """The shared peer-fusion rule (belief.peer_ring_fuse) -- this oracle's
+    phase-175 protocol, moved into belief.py in phase 176 so the actor's filter
+    and every oracle fuse peer claims identically (owner: one rule across
+    everything). safety: the phase-178 receiver-safety variant, or None."""
+    return peer_ring_fuse(p, peer_xy, peer_conf, d_meas, use, generator, gate_frac, jitter, safety=safety)
 
-    The simple peer protocol (owner sign-off 2026-10-21: "relatively simple,
-    no communication state machine"): an arrived robot broadcasts its
-    believed position and confidence; a robot still travelling that hears it
-    treats the claim as a point landmark at range d_meas = 1/s - 1. The
-    ring's width comes from the sender's own confidence (belief_conf =
-    exp(-var/0.02) -> sigma = sqrt(-0.02 ln conf)) plus a small range floor;
-    the shared filter's 12u peer floor (it protects the actor) would make
-    such a ring useless for a 5u target. Innovation gate: fuse only when at
-    least gate_frac of the receiver's own particles already lie within 2
-    sigma of the ring -- a claim the cloud disagrees with is ignored, not
-    averaged in. Resamples on the ring weights; returns the new cloud.
-    p: (n, k, 3) normalized; peer_xy: (n, 2) normalized; peer_conf, d_meas:
-    (n,) (d_meas normalized); use: (n,) bool.
-    """
-    if not bool(use.any()):
-        return p
-    gen = generator if (generator is not None and generator.device == p.device) else None
-    sig = torch.sqrt(-0.02 * torch.log(peer_conf.clamp(min=1e-3, max=0.999))) + 0.01      # (n,)
-    d_pred = torch.sqrt((p[:, :, 0] - peer_xy[:, 0:1]) ** 2 + (p[:, :, 1] - peer_xy[:, 1:2]) ** 2)
-    err = (d_pred - d_meas.view(-1, 1)) / sig.view(-1, 1)
-    agree = (err.abs() < 2.0).float().mean(dim=1)
-    use = use & (agree >= gate_frac)
-    if not bool(use.any()):
-        return p
-    lw = -0.5 * err * err
-    w = torch.exp(lw - lw.max(dim=1, keepdim=True).values)
-    w = w / w.sum(dim=1, keepdim=True).clamp(min=1e-12)
-    n, k, _ = p.shape
-    idx = torch.multinomial(w.clamp(min=1e-12), k, replacement=True, generator=gen)
-    res = torch.gather(p, 1, idx.unsqueeze(2).expand(n, k, 3)).clone()
-    res[:, :, :2] = res[:, :, :2] + torch.randn(n, k, 2, device=p.device, generator=gen) * jitter
-    return torch.where(use.view(-1, 1, 1), res, p)
+
+def _info_credit(worker, arena_ids, locals_, p_before, p_after, use, kind, ring = None):
+    """DIAGNOSTIC (cfg.renewal_info_log; reads true pose): the counterfactual
+    value of each fused reception -- the receiver's true position error
+    without the claim minus with it, in u (positive = the message helped).
+    docs/research/credit_assignment_design.md 3a / validation gate 2. Accumulated on
+    worker.info_credit[kind]; a summary line prints every 1000 ticks."""
+    if not hasattr(worker, "info_credit"):
+        worker.info_credit = {}
+    acc = worker.info_credit.setdefault(kind, {"heard": 0, "fused": 0, "sum": 0.0, "sumsq": 0.0,
+                                               "neg": 0, "big_neg": 0})
+    idx = [int(i) for i in torch.nonzero(use).view(-1).tolist()]
+    if idx:
+        e0 = belief_read(p_before[idx])[:, :2].cpu().numpy() * ARENA_HALF
+        e1 = belief_read(p_after[idx])[:, :2].cpu().numpy() * ARENA_HALF
+        if ring is not None:
+            # deterministic counterfactual: the ring likelihood's importance-
+            # weighted mean of the SAME cloud, no resampling or jitter noise
+            peer_xy, peer_conf, d_meas = ring
+            sig = torch.sqrt(-0.02 * torch.log(peer_conf[idx].clamp(min=1e-3, max=0.999))) + 0.01
+            pb = p_before[idx]
+            d_pred = torch.sqrt((pb[:, :, 0] - peer_xy[idx, 0:1]) ** 2 + (pb[:, :, 1] - peer_xy[idx, 1:2]) ** 2)
+            lw = -0.5 * ((d_pred - d_meas[idx].view(-1, 1)) / sig.view(-1, 1)) ** 2
+            w = torch.softmax(lw, dim=1)
+            ew = (w.unsqueeze(2) * pb[:, :, :2]).sum(dim=1).cpu().numpy() * ARENA_HALF
+        for j, i in enumerate(idx):
+            acc["heard"] += 1
+            if np.allclose(e0[j], e1[j]):
+                continue                                   # the innovation gate refused it
+            tp, _deg = _true_pose(worker, int(arena_ids[i]), int(locals_[i]))
+            if tp is None:
+                continue
+            g = float(np.linalg.norm(e0[j] - tp) - np.linalg.norm(e1[j] - tp))
+            if ring is not None:
+                gw = float(np.linalg.norm(e0[j] - tp) - np.linalg.norm(ew[j] - tp))
+                acc["wsum"] = acc.get("wsum", 0.0) + gw
+                acc["wneg"] = acc.get("wneg", 0) + int(gw < 0.0)
+            # calibration-aware alternative (proper scoring rule): change in the
+            # log-likelihood of the true position under the cloud (Gaussian KDE,
+            # bandwidth LL_BW_U); overconfident tightening around a wrong mean
+            # scores negative even when the mean moved closer
+            ll0 = cloud_loglik(p_before[i], tp)
+            ll1 = cloud_loglik(p_after[i], tp)
+            acc["llsum"] = acc.get("llsum", 0.0) + (ll1 - ll0)
+            acc["llneg"] = acc.get("llneg", 0) + int(ll1 < ll0)
+            acc["fused"] += 1
+            acc["sum"] += g
+            acc["sumsq"] += g * g
+            acc["neg"] += int(g < 0.0)
+            acc["big_neg"] += int(g < -1.0)
+    now = int(worker.step_count.get(int(arena_ids[0]), 0)) if len(arena_ids) else 0
+    if now % 1000 == 0 and kind == "peer" and getattr(worker, "_info_last_print", None) != now:
+        worker._info_last_print = now
+        for k, a in sorted(worker.info_credit.items()):
+            f = max(a["fused"], 1)
+            print(f"RENEWAL_INFO tick={now} kind={k} heard={a['heard']} fused={a['fused']} "
+                  f"mean_gain_u={a['sum'] / f:.3f} std_gain_u={math.sqrt(max(a['sumsq'] / f - (a['sum'] / f) ** 2, 0.0)):.3f} "
+                  f"sum_gain_u={a['sum']:.1f} "
+                  f"frac_neg={a['neg'] / f:.3f} frac_neg_gt1u={a['big_neg'] / f:.3f} "
+                  f"w_mean_gain_u={a.get('wsum', 0.0) / f:.3f} w_frac_neg={a.get('wneg', 0) / f:.3f} "
+                  f"ll_mean_gain={a.get('llsum', 0.0) / f:.4f} ll_frac_neg={a.get('llneg', 0) / f:.3f}", flush=True)
 
 
 def choose_detour(est, target, landmarks, detour_max, detour_gain):
@@ -600,18 +576,44 @@ def renewal_oracle_motors(worker, arena_ids, locals_, walls, wall_seed_xy, cfg, 
     motor = torch.zeros(n, MOTOR_SIZE, device=device)
 
     event_tc = None
+    # DIAGNOSTIC (credit_probe.py, phase 178 V1/V2; reads true pose)
+    probe_on = bool(getattr(cfg, "credit_probe", False)) and hasattr(worker, "snapshot")
+    # the phase-178 two_agree receiver variant needs the drawn row's senderId too
+    two_agree = str(getattr(cfg, "peer_safety", "off")) == "two_agree"
+    probe_ev = None
     if shared_event is not None:
         event_seed_obs, walls, wall_seed_xy = shared_event
     else:
         if getattr(cfg, "oracle_shared_event", False) and seeds is not None and rows is not None:
-            event_tc, event_seed_obs, walls, wall_seed_xy = sample_split_event(
-                seeds, walls, rows, valid, cfg, rng, wall_seed_xy=wall_seed_xy)
+            if probe_on or two_agree:
+                # the same single draw; return_peer only adds the drawn row's senderId
+                event_tc, event_seed_obs, walls, wall_seed_xy, probe_ev = sample_split_event(
+                    seeds, walls, rows, valid, cfg, rng, wall_seed_xy=wall_seed_xy, return_peer=True)
+            else:
+                event_tc, event_seed_obs, walls, wall_seed_xy = sample_split_event(
+                    seeds, walls, rows, valid, cfg, rng, wall_seed_xy=wall_seed_xy)
         else:
             dummy_seeds = torch.zeros(n, SEED_SIZE, device=device)
             dummy_rows = torch.zeros(n, 1, MESSAGE_SIZE + 2, device=device)
             dummy_valid = torch.zeros(n, 1, dtype=torch.bool, device=device)
             _tc, event_seed_obs, walls, wall_seed_xy = sample_split_event(
                 dummy_seeds, walls, dummy_rows, dummy_valid, cfg, rng, wall_seed_xy=wall_seed_xy)
+
+    if getattr(cfg, "renewal_info_log", False) and event_tc is not None:
+        # DIAGNOSTIC (gate 2, crowding-out): what kind of transmitter won this
+        # tick's single-receiver draw, per robot-tick
+        dc = worker.__dict__.setdefault("draw_counts", {"seed": 0, "wall": 0, "neighbour": 0, "none": 0})
+        s_hit = event_seed_obs.abs().sum(dim=1) > 0
+        w_hit = walls.abs().sum(dim=1) > 0
+        nb_hit = event_tc[:, MESSAGE_SIZE] > 0
+        dc["seed"] += int(s_hit.sum()); dc["wall"] += int(w_hit.sum()); dc["neighbour"] += int(nb_hit.sum())
+        dc["none"] += int((~s_hit & ~w_hit & ~nb_hit).sum())
+        now_d = int(worker.step_count.get(int(arena_ids[0]), 0)) if n else 0
+        if now_d % 1000 == 0 and getattr(worker, "_draw_last_print", None) != now_d:
+            worker._draw_last_print = now_d
+            tot = max(sum(dc.values()), 1)
+            print(f"RENEWAL_DRAW tick={now_d} " + " ".join(f"{k}={v / tot:.4f}" for k, v in dc.items())
+                  + f" robot_ticks={tot}", flush=True)
 
     if not hasattr(worker, "simple_heading"):
         worker.simple_heading = {}
@@ -723,12 +725,23 @@ def renewal_oracle_motors(worker, arena_ids, locals_, walls, wall_seed_xy, cfg, 
         particles_batch = belief_update(particles_batch, seed_obs, rng, wall_obs=walls,
                                         wall_seed_xy=wall_seed_xy, heading_noise_scale=heading_noise)
     particles_batch[:, :, :2] = particles_batch[:, :, :2].clamp(-SAFETY_LIMIT, SAFETY_LIMIT)
+    if getattr(cfg, "filter_err_log", False) and hasattr(worker, "snapshot"):
+        # DIAGNOSTIC: the oracle's own filter on the FILTER_ERR statistics
+        # (before its private heading fixes this tick, after its measurements)
+        from observation import _log_filter_error
+        _log_filter_error(worker, arena_ids, locals_, particles_batch, tag = "ORACLE_FILTER_ERR")
     peer_comms = bool(getattr(cfg, "renewal_peer_comms", False))
     peer_conf_min = float(getattr(cfg, "renewal_peer_conf_min", 0.85))
+    peer_send = str(getattr(cfg, "renewal_peer_send", "arrived"))
+    peer_fresh_ticks = int(getattr(cfg, "renewal_peer_fresh_ticks", 200))
+    peer_calib_err = float(getattr(cfg, "renewal_peer_calib_err", 3.0))
     landmarks_on = bool(getattr(cfg, "landmarks", False))
     lm_idx = [-1] * n            # which landmark this tick's reception is, if any
     lm_str = [0.0] * n
-    if (peer_comms or landmarks_on) and event_tc is not None:
+    ceiling = str(getattr(cfg, "renewal_comm_ceiling", "off"))
+    ceil_fused = [False] * n
+    p_probe = particles_batch
+    if (peer_comms or landmarks_on or ceiling != "off") and event_tc is not None:
         msg = event_tc[:, :MESSAGE_SIZE]
         strength = event_tc[:, MESSAGE_SIZE]
         not_arrived = torch.tensor([worker.simple_state.get(int(arena_ids[i]), {}).get(int(locals_[i])) != "arrived"
@@ -741,14 +754,58 @@ def renewal_oracle_motors(worker, arena_ids, locals_, walls, wall_seed_xy, cfg, 
                     lm_idx[i] = int(np.argmin(np.linalg.norm(LANDMARK_POS - xy, axis=1)))
                     lm_str[i] = float(strength[i])
         # landmarks always fuse (map geometry); peer beacons only with peer_comms
+        is_ceil = (strength > 0) & (msg[:, LANDMARK_FLAG_SLOT] == CEILING_FLAG)
         use = (strength > 0) & not_arrived & (
             (is_lm & landmarks_on) |
-            ((~is_lm) & (msg[:, 2] >= peer_conf_min) & peer_comms))
+            ((~is_lm) & (~is_ceil) & (msg[:, 2] >= peer_conf_min) & peer_comms))
         d_meas = _range_from_strength(strength.clamp(min=1e-6))
+        info_log = bool(getattr(cfg, "renewal_info_log", False))
+        p_before = particles_batch
+        from belief import peer_safety_args, peer_hold_gather, peer_hold_scatter
+        safety = peer_safety_args(cfg)
+        if two_agree and probe_ev is not None:
+            hold_keys = [(int(arena_ids[i]), int(locals_[i])) for i in range(n)]
+            hold_store = worker.__dict__.setdefault("_peer_hold_oracle", {})
+            hold = peer_hold_gather(hold_store, hold_keys, device)
+            now_t = torch.tensor([float(worker.step_count.get(int(a), 0)) for a in arena_ids], device=device)
+            safety = peer_safety_args(cfg, hold, now_t, probe_ev[:, MESSAGE_SIZE + 1])
         particles_batch = peer_ring_update(particles_batch, msg[:, 0:2], msg[:, 2], d_meas, use, rng,
-                                           float(getattr(cfg, "renewal_peer_gate", 0.1)), 0.003)
+                                           float(getattr(cfg, "renewal_peer_gate", 0.1)), 0.003,
+                                           safety=safety)
+        if two_agree and probe_ev is not None:
+            peer_hold_scatter(hold_store, hold_keys, hold)
+        if info_log:
+            _info_credit(worker, arena_ids, locals_, p_before, particles_batch, use & ~is_lm, "peer",
+                         ring = (msg[:, 0:2], msg[:, 2], d_meas))
+            _info_credit(worker, arena_ids, locals_, p_before, particles_batch, use & is_lm, "landmark")
+        if ceiling != "off":
+            # DIAGNOSTIC: true-position claims, fused ungated (they are exact)
+            use_c = is_ceil & not_arrived
+            p_before = particles_batch
+            particles_batch = peer_ring_update(particles_batch, msg[:, 0:2], msg[:, 2], d_meas, use_c, rng,
+                                               0.0, 0.003)
+            if info_log:
+                _info_credit(worker, arena_ids, locals_, p_before, particles_batch, use_c, "ceiling",
+                             ring = (msg[:, 0:2], msg[:, 2], d_meas))
+            ceil_fused = use_c.tolist()
+            if getattr(cfg, "oracle_debug_wall_log", False) and bool(use_c.any()):
+                print(f"RENEWAL_CEIL heard={int(use_c.sum())} tick={int(worker.step_count.get(int(arena_ids[0]), 0))}")
         if getattr(cfg, "oracle_debug_wall_log", False) and bool(use.any()):
             print(f"RENEWAL_PEER heard={int(use.sum())} tick={int(worker.step_count.get(int(arena_ids[0]), 0))}")
+    if probe_on:
+        import credit_probe
+        if probe_ev is not None:
+            # every robot-sender reception, fused or not (an arrived receiver
+            # never fuses; it is still logged, with fused 0)
+            pm = probe_ev[:, :MESSAGE_SIZE]
+            ps = probe_ev[:, MESSAGE_SIZE]
+            sid = probe_ev[:, MESSAGE_SIZE + 1]
+            heard_rb = (ps > 0) & (sid > 0) & (sid < 100000) & ~(
+                (pm[:, LANDMARK_FLAG_SLOT] == 1.0) & (pm[:, 2] == 1.0)) & (pm[:, LANDMARK_FLAG_SLOT] != CEILING_FLAG)
+            credit_probe.record(worker, arena_ids, locals_, p_probe, particles_batch, heard_rb, pm[:, 0:2],
+                                pm[:, 2].clamp(0.0, 1.0), _range_from_strength(ps.clamp(min=1e-6)), sid, cfg)
+        else:
+            credit_probe.record_states(worker, arena_ids, locals_, particles_batch, cfg)
     conf_batch = belief_conf(particles_batch)
     br_batch = belief_read(particles_batch)
 
@@ -1367,6 +1424,31 @@ def renewal_oracle_motors(worker, arena_ids, locals_, walls, wall_seed_xy, cfg, 
             h_vec = np.array([math.cos(heading), math.sin(heading)])
             target = worker.simple_target.get(a, {}).get(l)
             delta = None        # set only when this tick steers to the target itself
+            # DIAGNOSTIC (renewal_comm_ceiling="pos_heading"): heading from
+            # consecutive fixed positions -- landmark_heading_fix's geometry
+            # with the filter's post-fusion estimate as the fixed endpoint.
+            if ceiling == "pos_heading":
+                if aux.get("cf_last_tick") != now - 1 or aux.get("cf_p0") is None:
+                    aux["cf_p0"], aux["cf_dr"] = est_pos.copy(), est_pos.copy()
+                aux["cf_last_tick"] = now
+                aux["cf_dr"] = aux["cf_dr"] + move_i * h_vec
+                if ceil_fused[i]:
+                    phi = landmark_heading_fix(aux["cf_p0"], aux["cf_dr"], est_pos)
+                    if phi is not None:
+                        if abs(phi) <= 0.6:
+                            worker.simple_heading[a][l] += phi
+                            particles_batch[i, :, 2] = particles_batch[i, :, 2] + phi
+                            aux["path_since_fix"], aux["fix_valid"] = 0.0, True
+                            heading = worker.simple_heading[a][l]
+                            h_vec = np.array([math.cos(heading), math.sin(heading)])
+                        if debug:
+                            _tp, true_deg = _true_pose(worker, a, l)
+                            he = "-" if true_deg is None else "%.1f" % math.degrees(
+                                _wrap(heading - math.radians(true_deg)))
+                            pe = "-" if _tp is None else "%.1f" % float(np.linalg.norm(est_pos - _tp))
+                            print(f"RENEWAL_CEIL_FIX arena={a} robot={l} tick={now} phi_deg={math.degrees(phi):.1f} "
+                                  f"heading_err_after={he} pos_err={pe}")
+                        aux["cf_p0"], aux["cf_dr"] = est_pos.copy(), est_pos.copy()
             # budget: the posterior heading sigma at the last fix plus drift
             # since (the residual fraction once calibrated, if calibration is on)
             eff_drift = drift * (calib_residual if aux["wheel"].n >= calib_min_n else 1.0)
@@ -1486,7 +1568,44 @@ def renewal_oracle_motors(worker, arena_ids, locals_, walls, wall_seed_xy, cfg, 
         if peer_comms:
             if not hasattr(worker, "renewal_beacon"):
                 worker.renewal_beacon = {}
-            if worker.simple_state[a][l] == "arrived" and conf_i >= peer_conf_min:
+            st_now = worker.simple_state[a][l]
+            if peer_send == "random":
+                # DIAGNOSTIC (gate 2's arm d): a confident claim of a uniformly
+                # random position, from every travelling robot; its own RNG so
+                # the filter's stream is untouched
+                if not hasattr(worker, "_random_claim_rng"):
+                    worker._random_claim_rng = np.random.default_rng(12345)
+                if st_now != "arrived":
+                    rx, ry = worker._random_claim_rng.uniform(-0.9, 0.9, size=2)
+                    worker.renewal_beacon.setdefault(a, {})[l] = (float(rx), float(ry), 0.95)
+                else:
+                    worker.renewal_beacon.setdefault(a, {}).pop(l, None)
+                send = None
+            elif peer_send in ("calibrated", "calibrated_arrived"):
+                # DIAGNOSTIC (E2, reads true pose): the believed position, sent
+                # with conf 0.95 only while it is truly within
+                # renewal_peer_calib_err -- perfect calibration of an honest
+                # claim; "calibrated_arrived" keeps the arrived-only senders
+                tp, _deg = _true_pose(worker, a, l)
+                bx, by = float(br_batch[i, 0]), float(br_batch[i, 1])
+                good = (tp is not None and (peer_send == "calibrated" or st_now == "arrived") and
+                        math.hypot(bx * ARENA_HALF - tp[0], by * ARENA_HALF - tp[1]) < peer_calib_err)
+                if good:
+                    worker.renewal_beacon.setdefault(a, {})[l] = (bx, by, 0.95)
+                else:
+                    worker.renewal_beacon.setdefault(a, {}).pop(l, None)
+                send = None
+            elif peer_send == "fresh":
+                # fresh beacon: travelling robots that heard a wall within
+                # renewal_peer_fresh_ticks (their position was just pinned)
+                heard = [t for t in aux.get("s_last", []) if t is not None]
+                send = (st_now in ("edge_follow", "navigate") and bool(heard)
+                        and now - max(heard) <= peer_fresh_ticks)
+            else:
+                send = st_now == "arrived"
+            if send is None:
+                pass
+            elif send and conf_i >= peer_conf_min:
                 worker.renewal_beacon.setdefault(a, {})[l] = (float(br_batch[i, 0]), float(br_batch[i, 1]), conf_i)
             else:
                 worker.renewal_beacon.setdefault(a, {}).pop(l, None)

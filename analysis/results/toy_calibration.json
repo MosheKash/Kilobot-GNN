@@ -1,0 +1,54 @@
+{
+ "cells": [
+  "d3_honest_r1.probe.npz",
+  "d3_honest_r10.probe.npz",
+  "d3_honest_r2.probe.npz",
+  "d3_honest_r3.probe.npz",
+  "d3_honest_r4.probe.npz",
+  "d3_honest_r5.probe.npz",
+  "d3_honest_r6.probe.npz",
+  "d3_honest_r7.probe.npz",
+  "d3_honest_r8.probe.npz",
+  "d3_honest_r9.probe.npz"
+ ],
+ "fusions": 891311,
+ "sigma_c_u_q25_50_75": [
+  2.392909013584701,
+  3.153009212509097,
+  3.8712438246844867
+ ],
+ "claim_err_u_q25_50_75": [
+  1.898785568138193,
+  4.529632827869143,
+  7.988055360082999
+ ],
+ "claim_err_rms_per_axis_u": 5.235750442013948,
+ "s0_u_q25_50_75": [
+  0.983382109946566,
+  1.5306166075477041,
+  2.0390815802371023
+ ],
+ "err0_u_q25_50_75": [
+  1.8764585692078088,
+  4.557395377698991,
+  8.080263254390475
+ ],
+ "err0_rms_per_axis_u": 5.292139363355412,
+ "ll_credit_mean": 0.002675726088769358,
+ "ll_credit_frac_pos": 0.5183286193034754,
+ "fusions_per_receiver_q25_50_75": [
+  151.25,
+  326.5,
+  611.0
+ ],
+ "senders_per_receiver_q25_50_75": [
+  1.0,
+  2.0,
+  4.0
+ ],
+ "claim_err_autocorr_same_sender": {
+  "50": 0.9824601703036432,
+  "200": 0.9248963073422193,
+  "1000": 0.6922692843184385
+ }
+}

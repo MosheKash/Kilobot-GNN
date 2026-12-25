@@ -1,0 +1,203 @@
+% numbers.tex -- every number the paper quotes, in one place, with its source.
+% Rule: the text never types a result by hand; it uses these macros.
+% Source folders are under project/data/experiments/. "PENDING" = gap experiment not yet run.
+% All are settled<5u unless stated; CIs are 95% paired-replicate CIs (tools/pair_replicates.py).
+% \m{} wraps a value in math so the macros work both in text and inside $...$.
+\newcommand{\m}[1]{\ensuremath{#1}}
+
+% --- Protocol ---------------------------------------------------------------
+\newcommand{\nRobots}{187}            % 4 arenas, v2 seeds (ev_01 anchor_r0)
+\newcommand{\nRobotsReps}{175--226}    % robots per replicate r1-30 (mean 203), ev_01
+\newcommand{\nArenas}{4}
+\newcommand{\nTicks}{8000}
+% Spawn coverage ~0.29 quoted in main.tex (metric paragraph): tuning.md phase 165 (0.286; 0.297 elsewhere), earlier arena, no cell here.
+\newcommand{\arenaSide}{200}          % units
+
+% --- Comparators (ev_01_oracle_seeds, ev_04_d3_seeds) -----------------------
+\newcommand{\oracleRten}{\m{0.319 \pm 0.014}}       % silent renewal oracle, r1-10
+\newcommand{\oracleRthirty}{\m{0.320 \pm 0.031}}    % r1-30 (audit P0: sd 0.0315, was 0.032)
+\newcommand{\oracleVtwo}{\m{0.407 / 0.404}}         % v2 fs7 / fs1 (easy draw)
+\newcommand{\frozenVtwo}{\m{0.158 / 0.190}}         % frozen simple_oracle, v2
+\newcommand{\cloneRten}{\m{0.322 \pm 0.024}}        % D3 silent, r1-10
+\newcommand{\cloneMinusOracle}{\m{+0.002\ [-0.019, +0.023]}}
+
+% --- Claim 1: the ceiling (phase176_comm_ceiling; ev_02_calib_ceiling) ------
+\newcommand{\truthVtwo}{\m{0.782 / 0.825}}          % true-position claims, v2 only
+\newcommand{\truthRthirty}{\m{0.777 \pm 0.026}}    % P1: pa_02 ceilpos r1-30, CPU (r1-10: 0.784 +- 0.024)
+\newcommand{\truthGainRthirty}{\m{+0.455\ [+0.442, +0.468]}} % ceilpos - CPU silent oracle (pa_08), r1-30, 30/30 (r1-10: +0.442)
+\newcommand{\truthWinsRthirty}{30/30}
+\newcommand{\truthGainRten}{\m{+0.442\ [+0.422, +0.463]}} % pa_02 ceilpos - pa_08 o_silent, r1-10
+\newcommand{\truthHeadGainRten}{\m{+0.427\ [+0.406, +0.449]}} % pa_02 ceilph (position claims; receiver also re-anchors heading from consecutive fixes; no heading broadcast) - pa_08 o_silent, r1-10, 10/10
+\newcommand{\oracleCPURthirty}{\m{0.322 \pm 0.028}} % CPU silent oracle r1-30 (pa_08); r1-10 was 0.341 +- 0.022
+\newcommand{\oracleCPUMinusCUDA}{\m{+0.002\ [-0.014, +0.017]}} % CPU - CUDA silent oracle, r1-30, 17/30: no level shift (r1-10 alone: +0.022 [+0.003, +0.041])
+\newcommand{\calibGain}{\m{+0.063\ [+0.039, +0.086]}} % 10/10 reps
+\newcommand{\calibGainCPU}{\m{+0.077\ [+0.053, +0.101]}} % pa_05 calib - pa_08 o_silent, CPU r1-10, 10/10
+\newcommand{\calibGainCPUthirty}{\m{+0.084\ [+0.070, +0.098]}} % same, r1-30
+\newcommand{\calibWinsCPUthirty}{30/30}
+\newcommand{\calibArrivedGain}{\m{+0.056}}
+
+% --- Claim 2: honest beacons hurt (ev_03_comparators, ev_06_credit_gate) ----
+\newcommand{\honestHarm}{\m{-0.057\ [-0.086, -0.028]}} % D3+honest vs D3 silent, r1-10, 9/10
+\newcommand{\honestHarmCPU}{\m{-0.070\ [-0.090, -0.049]}} % CPU re-draw: pa_08 d3_honest - d3_silent r1-10, 0/10 wins
+\newcommand{\honestHarmCPUthirty}{\m{-0.065\ [-0.076, -0.053]}} % same, r1-30 (10u +0.002, 20u +0.025 [+0.017, +0.034])
+\newcommand{\honestHarmCPUthirtyWins}{0/30}
+\newcommand{\honestTenU}{\m{-0.003\ [-0.028, +0.022]}}    % CUDA, 10u (CPU: -0.001 [-0.018, +0.017])
+\newcommand{\honestTwentyU}{\m{+0.007\ [-0.003, +0.017]}} % CUDA, 20u, 9/10 (CPU: +0.033 [+0.014, +0.052], 10/10)
+\newcommand{\honestTwentyUCPU}{\m{+0.033\ [+0.014, +0.052]}} % CPU r1-10 (no longer cited in main.tex)
+\newcommand{\honestTwentyUCPUthirty}{\m{+0.025\ [+0.017, +0.034]}} % pa_08 d3_honest - d3_silent, settled_20, CPU r1-30
+\newcommand{\honestTwentyUCPUthirtyWins}{28/30}
+\newcommand{\cloneMinusOracleCPU}{\m{-0.017\ [-0.037, +0.003]}} % CPU D3 silent - CPU oracle silent r1-10; 20u -0.029 [-0.052, -0.006]
+\newcommand{\cloneMinusOracleCPUthirty}{\m{+0.000\ [-0.012, +0.012]}} % same, r1-30; 10u -0.025, 20u -0.025 [-0.037, -0.013]
+\newcommand{\cloneConfTrue}{40\%}                   % D3 confident stops truly <5u
+\newcommand{\cloneConfTrueBeacons}{19\%}
+\newcommand{\oracleConfTrue}{45\%}                  % 0.4548 (audit P0: was 46%)
+\newcommand{\cloneConfTrueCPU}{38\%}                % pa_results d3_silent, CPU r1-30 pooled
+\newcommand{\oracleConfTrueCPU}{37\%}               % pa_results o_silent, CPU r1-30 pooled
+\newcommand{\cloneConfTrueBeaconsCPU}{24\%}         % pa_results d3_honest, CPU r1-30 pooled
+\newcommand{\arrivedVsSilent}{\m{+0.004\ [-0.007, +0.015]}} % oracle arrived beacons vs silent, r1-30
+\newcommand{\arrivedWinsRthirty}{20/30}
+\newcommand{\arrivedVsSilentRten}{\m{+0.012\ [-0.002, +0.026]}} % r1-10 (ev_01)
+
+% --- Table I (r1-10 means; wins = replicates with a positive paired difference) -----
+\newcommand{\tabSilentOracle}{\m{0.319}}           % ev_01 silent r1-10
+\newcommand{\tabSilentClone}{\m{0.322}}            % ev_04 d3silent r1-10
+\newcommand{\tabHonest}{\m{0.265}}                 % ev_06 d3_honest r1-10
+\newcommand{\tabHonestWins}{1/10}                  % 9/10 negative
+\newcommand{\tabArrived}{\m{0.332}}                % ev_01 arrived r1-10
+\newcommand{\tabArrivedWins}{8/10}
+\newcommand{\tabCalib}{\m{0.382}}                  % ev_02 calib r1-10
+\newcommand{\tabCalibWins}{10/10}
+\newcommand{\tabRtwoa}{\m{0.155}}                  % ev_05 r2a_it30 r1,r3,r5 (n=3)
+\newcommand{\tabRtwoaWins}{0/3}
+\newcommand{\TthreeM}{\m{-0.003\ [-0.018, +0.012]}} % rl_04_t3 t3m it30 silent r1-10 - D3 silent
+
+% --- Claim 3: credit misranks (ev_06_credit_gate; rl_02_r2; ev_05_r2_ckpts)
+\newcommand{\nCredits}{nine}
+\newcommand{\nPolicies}{six}
+\newcommand{\bestRho}{0.75}                         % outcome DiD
+\newcommand{\dpRho}{0.68}                           % Delta P(err<5u)
+\newcommand{\loglikRho}{0.43}
+\newcommand{\loglikHonest}{\m{+3.7}}                % nats per robot paid to D3+honest
+\newcommand{\loglikHonestMoving}{\m{+1.2}}          % same, fusions into moving receivers only (ev_06 total_loglik)
+\newcommand{\fusHonest}{448}                         % ev_06 fusions per robot, D3+honest (GPU)
+\newcommand{\fusTrained}{328}                        % ev_06 fusions per robot, R2a it30 (GPU)
+\newcommand{\trainedPerFusion}{\m{-0.04}}           % ev_06 R2a mean_loglik_all per fusion (nats, all fusions)
+\newcommand{\RtwoaHarm}{\m{-0.167\ [-0.247, -0.087]}} % R2a it30 vs D3, r1,r3,r5
+\newcommand{\RtwoaCreditEp}{\m{+0.015, +0.067, +0.078, +0.028}} % rl_02_r2 r2a_s1 TB info_reward_per_credit, 8-it episode means
+\newcommand{\RtwoaVsStart}{\m{+0.009\ [-0.006, +0.025]}} % pa_06 CPU r1-10, it30 - honest start, 6/10
+\newcommand{\RtwoaStartVsSilent}{\m{-0.204\ [-0.215, -0.192]}} % pa_06 start - pa_08 d3_silent, 0/10
+\newcommand{\RtwobNull}{\m{+0.002\ [-0.011, +0.015]}} % R2b it30 vs D3, r1-10
+
+% --- Claim 4: mechanism (ev_07_harm_path) -----------------------------------
+\newcommand{\nFusions}{891k}
+\newcommand{\nStops}{1722}
+\newcommand{\spreadShare}{0.11\%}                   % positive-credit fusions into spread clouds
+\newcommand{\wrongAfterFusion}{61\%}
+\newcommand{\wrongOther}{73\%}
+\newcommand{\claimBias}{4.5}                        % median honest-claim error, units
+\newcommand{\wrongManyFusions}{72\%}                % robots with 31+ fusions
+\newcommand{\wrongNoFusions}{61\%}
+\newcommand{\wrongSilent}{63\%}
+
+% --- Claim 5: global reward too weak; structure vs capacity -----------------
+\newcommand{\vetoMove}{0.004}                       % phase 174 t2ax, bias 0.500 -> 0.504
+\newcommand{\wholeActorDrop}{\m{-0.36}}            % phase174_t2 T2 v1 (whole actor) - T2a/T1-fixed, mean of fs7/fs1 (pre-slip task)
+\newcommand{\scratchErr}{45--70}                    % median error (u): rl_02_r2 R3 it10/20 (45, 64) + rl_03_t2 it5-20 (54-70)
+\newcommand{\kOneBest}{0.122}                       % rl_05_kick rerun 3, 1 cell (bar 0.2317)
+\newcommand{\kOneBCStart}{0.098}                  % rl_05 bc_w96 step15000, 1-arena dev cell (BC start of the last two runs)
+\newcommand{\kOneClone}{0.463}                    % rl_04_t3 D3 silenced, same 1-arena cell
+\newcommand{\Tone}{\m{+0.004\ [-0.012, +0.020]}}    % T1 (1,525 params) - D3, ev_09
+\newcommand{\Ttwo}{\m{-0.017\ [-0.042, +0.009]}}    % T2 (4,789)
+\newcommand{\Tthree}{\m{-0.007\ [-0.025, +0.010]}}  % T3 (9,189)
+\newcommand{\Tfour}{\m{+0.000\ [-0.018, +0.018]}}   % T4 (15,765 params)
+\newcommand{\TfourParams}{15,765}             % pp_03 runs/T4/actor.pt
+\newcommand{\Tsix}{\m{-0.003\ [-0.025, +0.018]}}    % T6 (46,053)
+\newcommand{\Pfive}{\m{0.030 \pm 0.012}}            % P5 plain 24,101 params distilled
+\newcommand{\PfiveMinusClone}{\m{-0.292\ [-0.314, -0.270]}}
+
+% --- Claim 6: receiver-side fusion (ev_08_receiver_safety) ------------------
+% P3 (G2), CPU r1--10, pa_03_receiver_safety vs pa_08 comparators (analyze_pa.py)
+\newcommand{\safeTwoVsSilent}{\m{+0.006\ [-0.012, +0.024]}}
+\newcommand{\safeTwoVsHonest}{\m{+0.076\ [+0.052, +0.100]}}
+\newcommand{\safeTwoWins}{10/10}
+\newcommand{\safeTwoFus}{29}
+\newcommand{\safeHonestFus}{424}
+\newcommand{\safeSkipVsSilent}{\m{-0.030\ [-0.044, -0.016]}}
+\newcommand{\safeCapVsSilent}{\m{-0.093\ [-0.119, -0.067]}}
+\newcommand{\safeArrTwoVsSilent}{\m{+0.010\ [-0.001, +0.020]}}
+\newcommand{\safeBiasVsSilent}{\m{-0.056\ [-0.070, -0.042]}}
+\newcommand{\safeCIVsSilent}{\m{-0.039\ [-0.052, -0.026]}}
+\newcommand{\safeBiasTwentyU}{\m{+0.039\ [+0.021, +0.058]}}
+\newcommand{\safeArrBiasVsSilent}{\m{+0.013\ [-0.008, +0.034]}}
+\newcommand{\safetyResult}{\texttt{two\_agree} restores silent parity (\safeTwoVsSilent{} vs D3 silent; \safeTwoVsHonest{}, \safeTwoWins{} vs honest) by fusing $15\times$ less; no variant, including bias-floored (\safeBiasVsSilent) and covariance-intersection fusion (\safeCIVsSilent), beats silent at 5u}
+
+% --- Claim 4: toy model (paper/data/toy_model.json, toy_calibration.json; scripts/toy_model.py) ---------
+\newcommand{\toySigmaC}{3.15}                       % median stated claim sd (u)
+\newcommand{\toyBetaSigma}{1.66}                    % measured beta / sigma_c
+\newcommand{\toyAutocorr}{0.92}                     % same-sender claim-error autocorrelation at lag 200 ticks
+\newcommand{\toyKmed}{327}                          % median fusions per receiver
+\newcommand{\toyBstar}{13.3}                        % one-step credit positive for every bias below b* (u)
+\newcommand{\toyCredit}{\m{+11.7}}                  % cumulative log-lik credit at the measured point (nats)
+\newcommand{\toyTask}{\m{-0.072}}                   % P(|e|<5u) fusing - silent at the measured point
+\newcommand{\toyHonestSdTask}{\m{-0.048}}           % control: stated sd made honest, persistent errors
+\newcommand{\toyIidTask}{\m{+0.44}}                 % control: measured sd, independent errors
+\newcommand{\toyBand}{1.50--1.81}                   % beta/sigma_c range where credit > 0 and task < 0, k ~ 327 (grid)
+
+% --- Phase 180: can a robot tell when its own estimate is wrong? (ev_11_two_filters: silent D3, CPU r1-3, offline filter replays;
+%     trust.json from scripts/analyze.py, trust_hq.json from scripts/analyze_hq.py) --------------------------------------------
+\newcommand{\trustNstops}{507}                      % stopped robots, r1-3
+\newcommand{\trustWrongFrac}{62\%}                  % of them > 5u from target
+\newcommand{\trustConfAUC}{0.57}                    % AUC: filter conf at the stop is HIGHER for wrong stops (0.5 = chance)
+\newcommand{\trustTimeAUC}{0.65}                    % AUC: ticks since last wall/seed reading
+\newcommand{\trustSecondAUC}{0.45--0.68}            % AUC: disagreement with a second filter (7 variants, same or held-out evidence)
+\newcommand{\trustVisits}{1}                        % median wall/seed visits before the stop
+\newcommand{\trustConfHigh}{46/47}                  % conf >= 0.99 at the stop: wrong / all
+\newcommand{\trustWrongErrLast}{3.4}                % wrong stops: belief error at the last reading (u, median)
+\newcommand{\trustWrongErrStop}{11.6}               % wrong stops: belief error at the stop (u, median)
+\newcommand{\trustRightErr}{2.9}                    % right stops: belief error at the stop (u, median; 2.9 at last reading too)
+\newcommand{\trustAlreadyOff}{20\%}                 % wrong stops already > 5u off at their last reading
+\newcommand{\trustWrongHeadLast}{1.8}               % wrong stops: heading error at the last reading (deg, median)
+\newcommand{\trustWrongHeadStop}{8.3}               % wrong stops: heading error at the stop (deg, median)
+\newcommand{\trustRightHeadStop}{1.8}               % right stops: heading error at the stop (deg, median)
+\newcommand{\trustWrongBlind}{141}                  % wrong stops: path driven since the last reading (u, median)
+\newcommand{\trustRightBlind}{99}                   % right stops: same
+\newcommand{\headQAUC}{0.62}                        % heading noise h <= 0.004 in the filter: best AUC of (1 - conf) for wrong stops
+\newcommand{\headQRightCost}{70\%}                  % h = 0.002: right stops pushed below conf 0.85
+\newcommand{\headQWrongFlag}{80\%}                  % h = 0.002: wrong stops pushed below conf 0.85
+\newcommand{\headQErrZero}{7.5}                     % median guess error at the stop, h = 0 (u)
+\newcommand{\headQErr}{6.0}                         % same, h = 0.002 (u)
+
+% --- Listen once: one fused claim per sender (pb_01_listen_once, 2026-12-22; clone + honest beacons, CPU r1-10) -------------
+\newcommand{\onceVsSilent}{\m{-0.002\ [-0.015, +0.011]}}   % primary arm, verdict metric (5u)
+\newcommand{\onceVsHonest}{\m{+0.068\ [+0.048, +0.088]}}
+\newcommand{\onceWins}{10/10}                       % vs plain honest
+\newcommand{\onceTenU}{\m{+0.026\ [+0.013, +0.038]}}       % vs silent, 10u (secondary)
+\newcommand{\onceTwentyU}{\m{+0.026\ [+0.014, +0.037]}}    % vs silent, 20u (secondary)
+\newcommand{\onceDeafVsSilent}{\m{+0.005\ [-0.006, +0.016]}}  % ignored claims also hidden from the network
+\newcommand{\onceDeafMinusOnce}{\m{+0.006\ [-0.005, +0.018]}}
+\newcommand{\onceAgainVsSilent}{\m{-0.006\ [-0.024, +0.011]}} % same sender usable again after 400 ticks
+\newcommand{\onceFus}{2.2}                          % fusions per moving robot
+\newcommand{\onceErrBefore}{4.9}                    % receiver error before the one fusion (u, median)
+\newcommand{\onceErrAfter}{4.4}                     % same, after
+\newcommand{\onceImproved}{68\%}                    % share of these fusions that lowered the error
+
+% --- Phase 182: 200 robots per arena (pb_02_density200) and aligned neighbor errors (pb_03_copied_errors); clone, CPU, 2026-12-22 ---
+\newcommand{\denseSilent}{0.315}  % pb_02 n200 silent r1-10, settled<5u
+\newcommand{\denseHonestVsSilent}{\m{-0.092\ [-0.123, -0.061]}}  % pb_02 n200 honest - silent r1-10
+\newcommand{\denseOnceVsSilent}{\m{-0.025\ [-0.041, -0.009]}}  % pb_02 n200 once - silent r1-10
+\newcommand{\denseTwoVsSilent}{\m{+0.001\ [-0.019, +0.021]}}  % pb_02 n200 two_agree - silent r1-10
+\newcommand{\sparseHonestVsSilent}{\m{-0.055\ [-0.087, -0.022]}}  % pb_02 n50 honest - silent r1-10 (same drawings)
+\newcommand{\sparseOnceVsSilent}{\m{+0.008\ [-0.016, +0.032]}}  % pb_02 n50 once - silent r1-10 (same drawings)
+\newcommand{\denseOnceTenU}{\m{+0.026\ [+0.004, +0.048]}}  % pb_02 n200 once - silent, 10u
+\newcommand{\denseTwoTenU}{\m{+0.042\ [+0.024, +0.060]}}  % pb_02 n200 two_agree - silent, 10u
+\newcommand{\alignSilent}{0.13 / 0.13}  % pb_03 near-pair mean cosine, silent, 200 (r1-5) / 50 (r1-10) robots
+\newcommand{\alignOnce}{0.24 / 0.26}  % pb_03 near-pair mean cosine, once, 200 (r1-5) / 50 (r1-10) robots
+\newcommand{\alignHonest}{0.43 / 0.45}  % pb_03 near-pair mean cosine, honest, 200 (r1-5) / 50 (r1-10) robots
+\newcommand{\alignOnceDense}{\m{+0.11\ [+0.09, +0.13]}}  % pb_03 near-pair cosine, n200 once - silent
+\newcommand{\alignOnceSparse}{\m{+0.13\ [+0.09, +0.17]}}  % pb_03 near-pair cosine, n50 once - silent
+\newcommand{\alignHonestDense}{\m{+0.31\ [+0.26, +0.35]}}  % pb_03 near-pair cosine, n200 honest - silent
+\newcommand{\alignHonestSparse}{\m{+0.32\ [+0.29, +0.34]}}  % pb_03 near-pair cosine, n50 honest - silent
+\newcommand{\alignFarMax}{0.02}  % pb_03 pairs > 30u apart: largest arm mean /cosine/
+\newcommand{\sourceCount}{9.7}  % pb_03 n200 once: senders per receiver with >= 4 senders
+\newcommand{\sourceRatio}{0.28}  % pb_03 n200 once: /mean e/^2 / mean /e/^2 over a receiver's senders
+\newcommand{\sourceIndep}{0.13}  % same, if the senders were independent (mean 1/n)

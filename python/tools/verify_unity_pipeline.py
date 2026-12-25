@@ -61,7 +61,7 @@ for mod in ["replica_env", "oracle", "rl_driver"]:
 
 # Deliberately narrow. Plenty of comments and docstrings still SAY
 # "ReplicaWorker" -- they are this project's own record of why things are the
-# way they are, and docs/code-overview.md flags them as historical. What must
+# way they are, and docs/code.md flags them as historical. What must
 # not exist is anything that still WORKS: a live import of a simulator module,
 # or a driver still offering the --sim switch that used to pick one.
 grep = subprocess.run(

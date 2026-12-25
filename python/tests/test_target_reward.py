@@ -1,4 +1,4 @@
-"""Tests for the RL fine-tune reward (docs/tuning.md phase 164): per-robot
+"""Tests for the RL fine-tune reward (docs/research/tuning.md phase 164): per-robot
 assigned-target shaping, the shared arena potential, and the stop bonus.
 
 Pure CPU, no Unity player needed -- the reward math is faked-worker level,

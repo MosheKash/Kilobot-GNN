@@ -59,7 +59,7 @@ def test_costs_no_parameters_and_no_inputs():
     assert sum(p.numel() for p in on.parameters()) == sum(p.numel() for p in off.parameters())
     assert on.up1.in_features == off.up1.in_features
     assert on.head_motor.out_features == off.head_motor.out_features == 2
-    # the standing 24KB-as-int8 budget (docs/tuning.md phase 147)
+    # the standing 24KB-as-int8 budget (docs/research/tuning.md phase 147)
     assert sum(p.numel() for p in on.parameters()) <= 24 * 1024
 
 

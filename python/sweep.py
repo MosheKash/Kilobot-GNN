@@ -190,7 +190,7 @@ def suggest_params(trial):
     # swept here and is not set anywhere in this file; it must be set by hand
     # in the launching shell (KILOBOT_REWARD_SHAPING=5.0, the project's
     # standing recommendation) or every trial silently runs at Config's
-    # default of 0.0. See docs/sweep.md.
+    # default of 0.0. See docs/research/sweep.md.
     return {
         "KILOBOT_ACTOR_LR": trial.suggest_float("actor_lr", 3e-5, 1e-3, log=True),
         "KILOBOT_CRITIC_LR": trial.suggest_float("critic_lr", 1e-4, 3e-3, log=True),

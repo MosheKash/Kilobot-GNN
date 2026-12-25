@@ -19,7 +19,7 @@ mkdir -p "$OUT"
 
 # The systemd --user environment has no conda activation: name the env's
 # interpreter explicitly.
-PY=/home/moshe/miniconda3/envs/kilobot-gnn/bin/python
+PY="${PYTHON:-python}"
 export MALLOC_ARENA_MAX=2
 export MALLOC_TRIM_THRESHOLD_=134217728
 

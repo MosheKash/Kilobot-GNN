@@ -1,5 +1,5 @@
 """Phase 170: the peer fix -- the multi-beacon position fix that replaces
-single-ring ring fusion (docs/tuning.md phase 169's measured -0.10).
+single-ring ring fusion (docs/research/tuning.md phase 169's measured -0.10).
 
 Two levels: the Gauss-Newton solver directly (accuracy and the residual
 consistency test), and the full belief_update path (gates, bounded-mass

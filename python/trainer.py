@@ -23,6 +23,7 @@ from reward import (compute_rewards, coverage, reward_components, belief_confide
                     belief_errors, arena_potential, honest_confidences,
                     beacon_overclaim_penalty)
 from ppo import ppo_update
+from teacher import run_teacher_beta, run_teacher_drive_p
 from metrics import Logger, rollout_stats, build_histograms, merge_stats, tb_view
 from env_worker import EnvWorker
 from checkpoint import save_checkpoint, export_actor
@@ -155,7 +156,7 @@ class Trainer:
         # on that device: torch.Generator accepts a device argument before a
         # CUDA context is established, so a generator constructed too early can
         # succeed here and mismatch at first use. belief._matched_generator is
-        # the second line of defence. See docs/code-history.md.
+        # the second line of defence. See docs/research/code-history.md.
         target_device = torch.device(self.cfg.device)
         if target_device.type == "cuda":
             torch.zeros(1, device = target_device)
@@ -251,6 +252,10 @@ class Trainer:
         worker.image_id[k] = index
         worker.databases[k] = {}
         worker.hidden[k] = {}
+        if hasattr(worker, "teacher_hidden"):     # config.teacher_ckpt (teacher.py)
+            worker.teacher_hidden[k] = {}
+        if hasattr(worker, "teacher_driven"):     # config.teacher_drive_p0 (teacher.py)
+            worker.teacher_driven.pop(k, None)
         worker.last_motor[k] = {}
         worker.last_dec_step[k] = {}
         worker.odometer[k] = {}
@@ -272,6 +277,8 @@ class Trainer:
             worker.prev_belief_err.pop(k, None)
         if hasattr(worker, "pending_stop_bonus"):
             worker.pending_stop_bonus[k] = {}
+        if hasattr(worker, "pending_info"):
+            worker.pending_info[k] = {}
         if hasattr(worker, "stop_bonus_paid"):
             worker.stop_bonus_paid[k] = {}
         if hasattr(worker, "oracle_ever_localized"):
@@ -330,6 +337,8 @@ class Trainer:
         # why only training runs ever saw this.
         for attr in ("_spawn_heading_cache", "turn_anchor", "turn_anchor_set_tick",
                      "belief_fit", "belief_anchor", "_stable_belief_heading",
+                     # the displacement heading fix's open leg (phase 176)
+                     "heading_fix_state", "peak_fix",
                      "_last_ac_injection_tick", "_predict_update_debug_seen",
                      "_wall_debug_seen",
                      # arrival-gate protection state (actor_io._arrival_gate_
@@ -450,6 +459,8 @@ class Trainer:
         self._roll_stop_bonus_count = 0
         self._roll_stop_bonus_missed = 0
         self._roll_acc_income_sum = 0.0
+        self._roll_info_reward_sum = 0.0
+        self._roll_info_reward_count = 0
         self._roll_time_cost_sum = 0.0
         self._roll_belief_conf_bonus_sum = 0.0
         self._roll_shaping_sum = 0.0
@@ -476,6 +487,7 @@ class Trainer:
                 self._t_snap = self._t_snap + (time.time() - t)
                 t = time.time()
                 self._act(buffer, policy, worker, decision_steps)
+                self._flush_info_credit(buffer, worker)
                 if getattr(self.cfg, "oracle_send_visual_state", False):
                     self._send_visual_states(worker)
                 if single:
@@ -489,6 +501,37 @@ class Trainer:
             self._n_msgs = self._n_msgs + c
         self._t_env = self._t_step + self._t_getsteps
         return buffer
+
+    def _flush_info_credit(self, buffer, worker):
+        """Pay the information credit this tick's act() just computed
+        (observation._credit_info -> worker.pending_info) into the step
+        _record_snapshots recorded for this same tick: into its info_reward
+        (the message head's immediate credit) and its reward (the hybrid: the
+        motor GAE carries it). The receptions fused this tick carry content set
+        by each sender's previous decision, the one on air during this tick,
+        which is the decision buffer.decision_message_returns credits a step's
+        info to."""
+        k_info = float(getattr(self.cfg, "info_reward", 0.0))
+        pend_all = getattr(worker, "pending_info", None)
+        if k_info <= 0.0 or not pend_all:
+            return
+        for k, pend in pend_all.items():
+            if not pend:
+                continue
+            snap = worker.snapshot(k)
+            si = snap.get("step_index") if snap is not None else None
+            if si is not None:
+                step = buffer.steps[si]
+                info, reward = step["info_reward"], step["reward"]
+                m = info.shape[0]
+                for l, g in pend.items():
+                    if 0 <= l < m:
+                        info[l] += k_info * g
+                        reward[l] += k_info * g
+                        self._roll_info_reward_sum = getattr(self, "_roll_info_reward_sum", 0.0) + k_info * g
+                        self._roll_info_reward_count = getattr(self, "_roll_info_reward_count", 0) + int(g != 0)
+                        self._roll_reward_sum = self._roll_reward_sum + k_info * g
+            pend.clear()
 
     def _record_snapshots(self, buffer, worker, decision_steps):
         acting = {}
@@ -504,7 +547,7 @@ class Trainer:
             node = snap["node"]
             m = node.shape[0]
             edge_index = snap["edge_index"]
-            # reward_mode "target" (docs/tuning.md phase 165): the any-pixel
+            # reward_mode "target" (docs/research/tuning.md phase 165): the any-pixel
             # shape income (r_on/off_penalty/pack) is dropped -- it rewards
             # occupying SOMEONE's pixel, and the objective is the robot's OWN.
             # The separation term alone survives (anti-clumping along the
@@ -671,7 +714,7 @@ class Trainer:
                 self._roll_seed_find_bonus_sum = self._roll_seed_find_bonus_sum + float(find_reward.clamp(min = 0.0).sum())
                 self._roll_wall_find_penalty_sum = self._roll_wall_find_penalty_sum + float((-find_reward.clamp(max = 0.0)).sum())
 
-            # ── RL fine-tune reward (docs/tuning.md phases 164-165) ───────────
+            # ── RL fine-tune reward (docs/research/tuning.md phases 164-165) ───────────
             # Built around each robot's OWN assigned pixel: accuracy income
             # (smooth kernel, pays for being there -- tightest arrivals most),
             # potential-based shaping (the long-horizon approach gradient),
@@ -744,7 +787,7 @@ class Trainer:
                 # hysteresis band would otherwise collect the bonus every
                 # cycle -- benign for the settle metric (the robot IS at its
                 # pixel) but a standing incentive for confidence
-                # oscillation (docs/tuning.md phase 166).
+                # oscillation (docs/research/tuning.md phase 166).
                 if getattr(self.cfg, "stop_bonus", 0.0) > 0.0:
                     if not hasattr(worker, "stop_bonus_paid"):
                         worker.stop_bonus_paid = {}
@@ -764,7 +807,7 @@ class Trainer:
                     if pending:
                         pending.clear()
 
-            # ── belief-error terms (docs/tuning.md, the transmission phase) ──
+            # ── belief-error terms (docs/research/tuning.md, the transmission phase) ──
             # Deliberately OUTSIDE the `dists is not None` block: these pay
             # for correct localization, which is defined whether or not the
             # arena resolved anyone's assigned pixel, and errs was computed
@@ -844,6 +887,23 @@ class Trainer:
                 self._roll_global_shaping_count = self._roll_global_shaping_count + m
                 worker.prev_global_pot[k] = pot
 
+            # Reception-attributed information credit (docs/credit_assignment_
+            # design.md 3a/3b): each sender's summed counterfactual gain to its
+            # receivers this tick (observation._credit_info), paid into its
+            # OWN reward (the hybrid: the motor GAE carries it) and stored
+            # separately so the message head can be scored on it alone.
+            # The credit itself is computed by THIS tick's act(), which runs after
+            # this step is recorded, so _flush_info_credit adds it to this step
+            # then (here it is only allocated). Draining pending_info here instead
+            # stored each tick's credit on the NEXT step, and
+            # buffer.decision_message_returns paid it to the decision after the
+            # one whose content was heard (a2_04 README: credit correlated with
+            # the previous decision's claim error, not the credited one's).
+            info_vec = None
+            k_info = float(getattr(self.cfg, "info_reward", 0.0))
+            if k_info > 0.0:
+                info_vec = torch.zeros(m)
+
             self._roll_reward_sum = self._roll_reward_sum + float(reward.sum())
             self._roll_reward_count = self._roll_reward_count + m
             comp = reward_components(node, self.cfg, edge_index)
@@ -883,7 +943,7 @@ class Trainer:
 
             traj = torch.tensor([self._traj_for(worker, k, local) for local in range(m)], dtype=torch.long)
             si = buffer.add_step(k, snap["env_step"], node_store, snap["edge_index"], snap["edge_attr"],
-                                 worker.z[k], traj, reward, term, cut, is_decision)
+                                 worker.z[k], traj, reward, term, cut, is_decision, info_reward = info_vec)
             snap["step_index"] = si
 
             if success or timeout:
@@ -951,6 +1011,8 @@ class Trainer:
                 "stop_bonus_count": self._roll_stop_bonus_count,
                 "stop_bonus_missed": self._roll_stop_bonus_missed,
                 "acc_income_sum": self._roll_acc_income_sum,
+                "info_reward_sum": getattr(self, "_roll_info_reward_sum", 0.0),
+                "info_reward_count": getattr(self, "_roll_info_reward_count", 0),
                 "time_cost_sum": self._roll_time_cost_sum,
                 "belief_conf_bonus_sum": self._roll_belief_conf_bonus_sum,
                 "shaping_sum": self._roll_shaping_sum,
@@ -997,11 +1059,14 @@ class Trainer:
             for it in range(start_iter, iterations):
                 self.cfg.belief_conf_bonus = conf_bonus_schedule(bonus0, bonus_iters, it)
                 self.cfg.reward_shaping = shaping_schedule(shaping0, iterations, it)
+                if getattr(self.cfg, "teacher_drive_p0", 0.0) > 0.0:   # config.teacher_drive_p0
+                    self.cfg.teacher_drive_p = run_teacher_drive_p(self.cfg, iterations, it)
                 t0 = time.time()
                 buffer = self.collect(policy, critic)
                 t_collect = time.time() - t0
                 t1 = time.time()
-                ppo_logs = ppo_update(policy, critic, actor_opt, critic_opt, buffer, self.cfg)
+                ppo_logs = ppo_update(policy, critic, actor_opt, critic_opt, buffer, self.cfg,
+                                      **run_teacher_beta(self.cfg, iterations, it))
                 t_ppo = time.time() - t1
                 dt = time.time() - t0
                 step = step + self.cfg.rollout_steps

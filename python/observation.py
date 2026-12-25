@@ -20,10 +20,12 @@ import torch
 from belief import (belief_init, belief_predict, belief_update, belief_read, belief_track_anchor,
                     ANCHOR_STATE_SIZE, BELIEF_PARTICLES, ARENA_HALF, belief_conf,
                     LOCALIZED_CONF_THRESHOLD, SEED_LAYOUTS, TRIANGULATE_MIN_READINGS,
-                    HEADING_NOISE_SCALE, IR_RANGE, WALL_SPACING, _matched_generator)
+                    HEADING_NOISE_SCALE, IR_RANGE, WALL_SPACING, _matched_generator,
+                    HEADING_FIX_STATE_SIZE, heading_fix_advance, heading_fix_apply, cloud_loglik)
 from kilobot_gnn import SEED_SIZE, WALL_SIZE, MESSAGE_SIZE, MOTOR_SIZE, DB_ROW_SIZE, DB_CAPACITY, NODE_FEATURES, priv_cols, SPLIT_SEED_OFFSET, SPLIT_WALL_OFFSET, PROP_CONF_POS
 from kinematics import dead_reckon, split_tick_motion, split_track_update, split_track_read
 import evidence
+import peak_fix
 from spatial_hash import hilbert_order, mix_hash, assign_target_index
 
 
@@ -194,6 +196,14 @@ def gather_gru_state(worker, arena_ids, locals_, cfg):
 # the residual error is config.py's documented signed-angle-vs-turn_accum
 # limitation, not a re-anchoring timing issue.
 TURN_ANCHOR_REFRACTORY_TICKS = 40
+# fix_path_proprio's scaling: raw units per 1.0, and its clamp
+FIX_PATH_UNIT = 100.0
+FIX_PATH_CLAMP = 2.0
+# peak_obs_proprio's two columns (offset, alpha_now): raw units per 1.0 of the
+# offset, and the angle's clamp (rad)
+PEAK_OBS_COLS = 2
+PEAK_OFFSET_UNIT = 10.0
+PEAK_ALPHA_CLAMP = 1.0
 # The tick refractory alone is not sufficient. An oracle turn takes exactly 35
 # ticks, so during BC the anchor is latched for every turn it ever sees -- it
 # physically cannot re-fire mid-turn, and every training sample carries a clean
@@ -210,7 +220,7 @@ TURN_ANCHOR_REFRACTORY_TICKS = 40
 # turning. Deliberately a no-op on the BC training distribution -- it diverges
 # from the tick-only rule only for a turn past 40 ticks, which the oracle never
 # produces -- which is what makes it safe on an already-trained actor.
-# See docs/code-history.md.
+# See docs/research/code-history.md.
 TURN_ANCHOR_LATCH_RAD = math.pi / 2.0
 # Escape hatch. If the belief heading is bad enough that the implied rotation
 # never reaches the target, a pure rotation latch would hold the anchor
@@ -220,8 +230,89 @@ TURN_ANCHOR_LATCH_RAD = math.pi / 2.0
 TURN_ANCHOR_MAX_LATCH_TICKS = 200
 
 
+def _credit_info(worker, arena_ids, locals_, p_without, p_with, heard, sender_id, cfg):
+    """Reception-attributed counterfactual information credit (training only;
+    docs/research/credit_assignment_design.md 3a). For every robot whose single drawn
+    reception this tick was a fused peer claim: its TRUE position error with
+    the claim fused minus without it, in u, clipped to +-info_reward_clip,
+    credited to the sender (senderId - 1) in worker.pending_info[arena][local],
+    which the trainer pays out and the buffer attributes to the sender's
+    on-air message. Reads true positions from the trainer's snapshot -- the
+    same privilege the critic has; the deployed robot never sees it."""
+    idx = [int(i) for i in torch.nonzero(heard).view(-1).tolist()]
+    if not idx or not hasattr(worker, "snapshot"):
+        return
+    if not hasattr(worker, "pending_info"):
+        worker.pending_info = {}
+    clip = float(getattr(cfg, "info_reward_clip", 5.0))
+    ll = getattr(cfg, "info_credit", "loglik") == "loglik"
+    e0 = belief_read(p_without[idx])[:, :2].detach().cpu().numpy() * ARENA_HALF
+    e1 = belief_read(p_with[idx])[:, :2].detach().cpu().numpy() * ARENA_HALF
+    snaps = {}
+    for j, i in enumerate(idx):
+        a = int(arena_ids[i])
+        s = int(round(float(sender_id[i]))) - 1
+        if s < 0 or s == int(locals_[i]):
+            continue
+        if a not in snaps:
+            snap = worker.snapshot(a)
+            node = None if snap is None else snap.get("node")
+            snaps[a] = None if node is None else (node.cpu().numpy() if hasattr(node, "cpu") else np.asarray(node))
+        node = snaps[a]
+        l = int(locals_[i])
+        if node is None or l >= node.shape[0] or s >= node.shape[0]:
+            continue
+        tp = node[l, 0:2] * ARENA_HALF
+        if ll:
+            g = cloud_loglik(p_with[i], tp) - cloud_loglik(p_without[i], tp)
+        else:
+            g = float(np.linalg.norm(e0[j] - tp) - np.linalg.norm(e1[j] - tp))
+        g = max(-clip, min(clip, g))
+        per = worker.pending_info.setdefault(a, {})
+        per[s] = per.get(s, 0.0) + g
+
+
+def _log_filter_error(worker, arena_ids, locals_, particles, tag = "FILTER_ERR"):
+    """DIAGNOSTIC (cfg.filter_err_log; reads true pose): the actor filter's
+    true position error and conf, accumulated per robot-tick, printed as
+    FILTER_ERR every 1000 ticks (median error, frac conf>0.4, and error
+    among conf>0.4)."""
+    bp = belief_read(particles)[:, :2].detach().cpu().numpy() * ARENA_HALF
+    cf = belief_conf(particles).detach().cpu().numpy().reshape(-1)
+    acc = worker.__dict__.setdefault("_ferr_" + tag, {"err": [], "conf": [], "herr": []})
+    hd = torch.atan2(torch.sin(particles[:, :, 2]).mean(dim = 1),
+                     torch.cos(particles[:, :, 2]).mean(dim = 1)).detach().cpu().numpy()
+    snaps = {}
+    for i in range(len(arena_ids)):
+        a, l = int(arena_ids[i]), int(locals_[i])
+        if a not in snaps:
+            snap = worker.snapshot(a)
+            node = None if snap is None else snap.get("node")
+            snaps[a] = None if node is None else (node.cpu().numpy() if hasattr(node, "cpu") else np.asarray(node))
+        node = snaps[a]
+        if node is None or l >= node.shape[0]:
+            continue
+        acc["err"].append(float(np.linalg.norm(bp[i] - node[l, 0:2] * ARENA_HALF)))
+        acc["conf"].append(float(cf[i]))
+        dh = float(hd[i]) - math.atan2(float(node[l, 3]), float(node[l, 2]))
+        acc["herr"].append(abs((dh + math.pi) % (2 * math.pi) - math.pi))
+    now = int(worker.step_count.get(int(arena_ids[0]), 0)) if len(arena_ids) else 0
+    if now % 1000 == 0 and acc["err"] and worker.__dict__.get("_ferr_last_" + tag) != now:
+        worker.__dict__["_ferr_last_" + tag] = now
+        e, c = np.array(acc["err"]), np.array(acc["conf"])
+        hi = c > 0.4
+        he = np.degrees(np.array(acc["herr"])) if acc.get("herr") else np.array([np.nan])
+        hf = worker.__dict__.get("_hfix", {"n": 0, "before": [], "after": []})
+        fb = np.degrees(np.median(hf["before"])) if hf["before"] else float("nan")
+        fa = np.degrees(np.median(hf["after"])) if hf["after"] else float("nan")
+        print(f"{tag} tick={now} n={len(e)} med_err_u={np.median(e):.2f} mean_err_u={e.mean():.2f} "
+              f"frac_conf_gt0.4={hi.mean():.3f} med_err_confident_u={np.median(e[hi]) if hi.any() else float('nan'):.2f} "
+              f"med_head_err_deg={np.median(he):.1f} hfix_n={hf['n']} hfix_before_deg={fb:.1f} hfix_after_deg={fa:.1f}",
+              flush=True)
+
+
 def gather_split_state(worker, arena_ids, locals_, seeds_b, walls_b, cfg, rng, rows = None, valid = None,
-                       wall_seed_xy = None, arrived_claim = None):
+                       wall_seed_xy = None, arrived_claim = None, peer_event = None):
     n = arena_ids.shape[0]
     device = cfg.device
     hidden = cfg.split_gru_hidden
@@ -291,8 +382,32 @@ def gather_split_state(worker, arena_ids, locals_, seeds_b, walls_b, cfg, rng, r
     if debug_on:
         pre_predict_mean = particles[:, :, :2].mean(dim=1).clone()
         pre_predict_heading = particles[:, :, 2].clone()
+    hfix_on = bool(getattr(cfg, "heading_fix", False))
+    if hfix_on:
+        # the displacement heading fix's dead reckoning, at the heading this
+        # tick's motion started from (belief.heading_fix_advance)
+        if not hasattr(worker, "heading_fix_state"):
+            worker.heading_fix_state = {}
+        hfix = torch.zeros(n, HEADING_FIX_STATE_SIZE, device = device)
+        for i in range(n):
+            hs = worker.heading_fix_state.get(int(arena_ids[i]), {}).get(int(locals_[i]))
+            if hs is not None:
+                hfix[i] = hs.to(device)
+        h0 = torch.atan2(torch.sin(particles[:, :, 2]).mean(dim = 1), torch.cos(particles[:, :, 2]).mean(dim = 1))
+        hfix = heading_fix_advance(hfix, h0, x_local, y_local)
     particles = belief_predict(particles, x_local, y_local, dtheta, rng,
-                               heading_noise_scale = HEADING_NOISE_SCALE if getattr(cfg, "oracle_known_start_heading", False) else None)
+                               heading_noise_scale = _actor_heading_noise(cfg))
+    # cfg.filter_pos_noise > 0 (phase 176 diagnostic, default 0 = inert): the
+    # renewal oracle's position process noise per unit of travel, applied to
+    # the shared filter -- unmodelled motion (contact, slip) the cloud must
+    # be able to follow
+    fpn = float(getattr(cfg, "filter_pos_noise", 0.0) or 0.0)
+    if fpn > 0.0:
+        mv = torch.sqrt(x_local * x_local + y_local * y_local)
+        gen = rng if (rng is not None and rng.device == particles.device) else None
+        jit = torch.randn(particles.shape[0], particles.shape[1], 2, device = particles.device, generator = gen)
+        particles = particles.clone()
+        particles[:, :, :2] = particles[:, :, :2] + jit * (fpn * mv / ARENA_HALF).view(-1, 1, 1)
     if debug_on:
         post_predict_mean = particles[:, :, :2].mean(dim=1).clone()
         post_predict_heading = particles[:, :, 2].clone()
@@ -408,7 +523,10 @@ def gather_split_state(worker, arena_ids, locals_, seeds_b, walls_b, cfg, rng, r
         # separation cap; see evidence.consensus_filter).
         peer_pos, peer_conf, peer_strength = evidence.consensus_filter(
             peer_pos, peer_conf, peer_strength, particles, cfg)
-    elif rows is not None and getattr(cfg, "belief_comms", False):
+    elif rows is not None and getattr(cfg, "belief_comms", False) and getattr(cfg, "peer_fusion", "ring") == "legacy":
+        # LEGACY peer path (pre-phase-176): every row in range this tick, the
+        # most confident one fused with the 12u-floored sigma. It reads the
+        # whole neighbour database, not the tick's single drawn reception.
         rows_d = rows.to(device)
         peer_pos = rows_d[:, :, 0:2]
         peer_conf = rows_d[:, :, 2].clamp(0.0, 1.0) * valid.to(device)
@@ -456,12 +574,12 @@ def gather_split_state(worker, arena_ids, locals_, seeds_b, walls_b, cfg, rng, r
     particles = belief_update(particles, seeds_b.to(device), rng,
                               peer_pos = peer_pos, peer_conf = peer_conf, peer_strength = peer_strength,
                               wall_obs = walls_b.to(device),
-                              fit_ema = fit_batch,
+                              fit_ema = fit_batch if getattr(cfg, "filter_mcl_rescue", True) else None,
                               anchor = anchor_batch if getattr(cfg, "oracle_heading_triangulation", False) else None,
                               wall_seed_xy = wall_seed_xy.to(device) if wall_seed_xy is not None else None,
                               arrived_claim_pos = ac_pos, arrived_claim_conf = ac_conf,
                               arrived_claim_valid = ac_valid, arrived_claim_strength = ac_strength,
-                              heading_noise_scale = HEADING_NOISE_SCALE if getattr(cfg, "oracle_known_start_heading", False) else None,
+                              heading_noise_scale = _actor_heading_noise(cfg),
                               peer_innovation_min = float(getattr(cfg, "peer_innovation_min", 0.0) or 0.0),
                               peer_fix = peer_fix, peer_fix_topk = int(getattr(cfg, "peer_fix_topk", 6)),
                               peer_fix_resid_max = float(getattr(cfg, "peer_fix_resid_max", 1.5)),
@@ -469,6 +587,134 @@ def gather_split_state(worker, arena_ids, locals_, seeds_b, walls_b, cfg, rng, r
                               peer_inject_ok = peer_inject_ok, peer_injected = peer_injected,
                               peer_trust = peer_trust,
                               hop_k = hop_k)
+    if peer_event is not None and getattr(cfg, "peer_fusion", "ring") == "ring" and not evidence_on:
+        # The shared peer fusion (belief.peer_ring_fuse; phase 176, the same
+        # rule every oracle uses): the tick's ONE drawn reception, if it was a
+        # peer claim at or above the receiver's conf bar (PEER_CONF_MIN) -- or
+        # a landmark beacon when landmarks are on. Wall-seed rows carry conf 0
+        # and never pass; the comm-ceiling diagnostic's flagged rows are
+        # oracle-only.
+        import belief as _belief_mod
+        ev = peer_event.to(device)
+        msg = ev[:, :MESSAGE_SIZE]
+        strength = ev[:, MESSAGE_SIZE]
+        flag = msg[:, MESSAGE_SIZE - 1]
+        is_lm = (flag == 1.0) & (msg[:, 2] == 1.0)
+        is_ceil = flag == -1.0
+        use = (strength > 0) & (
+            (is_lm & bool(getattr(cfg, "landmarks", False))) |
+            ((~is_lm) & (~is_ceil) & (msg[:, 2] >= _belief_mod.PEER_CONF_MIN)))
+        once = int(getattr(cfg, "peer_once_ticks", 0))
+        if once != 0:
+            use = use & ~peer_once_ignored(worker, arena_ids, locals_, ev[:, MESSAGE_SIZE + 1], cfg).to(use.device)
+        fuse_log = float(getattr(cfg, "info_reward", 0.0)) > 0.0 or getattr(cfg, "filter_err_log", False)
+        if fuse_log:
+            # DIAGNOSTIC (PEER_FUSE every 1000 ticks): how many receptions were
+            # peers, how many claimed conf >= PEER_CONF_MIN, how many the ring
+            # actually moved, and the mean claimed conf / own conf of senders
+            fs = worker.__dict__.setdefault("_fuse_stats", {"heard": 0, "conf_ok": 0, "moved": 0, "conf_sum": 0.0})
+            heard_peer = (strength > 0) & (~is_lm) & (~is_ceil)
+            fs["heard"] += int(heard_peer.sum())
+            fs["conf_ok"] += int((heard_peer & (msg[:, 2] >= _belief_mod.PEER_CONF_MIN)).sum())
+            fs["conf_sum"] += float(msg[:, 2][heard_peer].sum())
+        p_probe = particles
+        if bool(use.any()):
+            d_meas = _belief_mod._range_from_strength(strength.clamp(min = 1e-6))
+            p_without = particles
+            # receiver-safety variant (phase 178 V3; None = the phase-176 rule)
+            safety = _belief_mod.peer_safety_args(cfg)
+            if safety is not None and safety["mode"] == "two_agree":
+                hold_keys = [(int(arena_ids[i]), int(locals_[i])) for i in range(n)]
+                hold_store = worker.__dict__.setdefault("_peer_hold", {})
+                hold = _belief_mod.peer_hold_gather(hold_store, hold_keys, device)
+                now_t = torch.tensor([float(worker.step_count.get(int(a), 0)) for a in arena_ids], device = device)
+                safety = _belief_mod.peer_safety_args(cfg, hold, now_t, ev[:, MESSAGE_SIZE + 1])
+            particles = _belief_mod.peer_ring_fuse(particles, msg[:, 0:2], msg[:, 2].clamp(0.0, 1.0),
+                                                   d_meas, use, rng, safety = safety)
+            if safety is not None and safety["mode"] == "two_agree":
+                _belief_mod.peer_hold_scatter(hold_store, hold_keys, hold)
+            if once != 0:
+                # only a claim that actually moved the cloud counts as used
+                moved = (particles != p_without).flatten(1).any(dim = 1) & use
+                store = worker.__dict__.setdefault("_peer_once", {})
+                for i in torch.nonzero(moved).flatten().tolist():
+                    a = int(arena_ids[i])
+                    store[(a, int(locals_[i]), int(ev[i, MESSAGE_SIZE + 1]))] = int(worker.step_count.get(a, 0))
+            if fuse_log:
+                fs["moved"] += int(((particles - p_without).abs().sum(dim = (1, 2)) > 0).sum())
+            if float(getattr(cfg, "info_reward", 0.0)) > 0.0 and ev.shape[1] > MESSAGE_SIZE + 1:
+                _credit_info(worker, arena_ids, locals_, p_without, particles,
+                             use & ~is_lm, ev[:, MESSAGE_SIZE + 1], cfg)
+        if getattr(cfg, "credit_probe", False) and hasattr(worker, "snapshot"):
+            # DIAGNOSTIC (credit_probe.py, phase 178 V1/V2; reads true pose):
+            # every robot-sender reception this tick, fused or not, with the
+            # cloud around the fusion call; draws nothing, writes nothing
+            import credit_probe
+            sid = ev[:, MESSAGE_SIZE + 1] if ev.shape[1] > MESSAGE_SIZE + 1 else None
+            heard_rb = (strength > 0) & (~is_lm) & (~is_ceil)
+            if sid is not None:
+                heard_rb = heard_rb & (sid > 0) & (sid < 100000)
+            credit_probe.record(worker, arena_ids, locals_, p_probe, particles, heard_rb, msg[:, 0:2],
+                                msg[:, 2].clamp(0.0, 1.0),
+                                _belief_mod._range_from_strength(strength.clamp(min = 1e-6)), sid, cfg)
+    if hfix_on:
+        mean_xy = particles[:, :, :2].mean(dim = 1) * ARENA_HALF
+        corr, applied, hfix = heading_fix_apply(
+            hfix, mean_xy, belief_conf(particles), float(cfg.heading_fix_conf),
+            float(cfg.heading_fix_min_leg), math.radians(float(cfg.heading_fix_max_deg)),
+            float(cfg.heading_fix_ratio_tol), float(cfg.heading_fix_gain))
+        if bool(applied.any()):
+            if getattr(cfg, "filter_err_log", False) and hasattr(worker, "snapshot"):
+                _log_heading_fix(worker, arena_ids, locals_, particles, corr, applied)
+            particles = particles.clone()
+            particles[:, :, 2] = particles[:, :, 2] + corr.unsqueeze(1)
+        for i in range(n):
+            worker.heading_fix_state.setdefault(int(arena_ids[i]), {})[int(locals_[i])] = hfix[i].detach().clone()
+    fs = worker.__dict__.get("_fuse_stats")
+    if fs is not None and len(arena_ids):
+        now = int(worker.step_count.get(int(arena_ids[0]), 0))
+        if now % 1000 == 0 and worker.__dict__.get("_fuse_last") != now:
+            worker._fuse_last = now
+            pend = sum(len(v) for v in getattr(worker, "pending_info", {}).values())
+            print(f"PEER_FUSE tick={now} heard_peer={fs['heard']} conf_ge_min={fs['conf_ok']} "
+                  f"fused={fs['moved']} mean_claimed_conf={fs['conf_sum'] / max(fs['heard'], 1):.3f} "
+                  f"pending_credit_senders={pend}", flush = True)
+    if getattr(cfg, "peak_fix", False):
+        # the shared wall-seed peak heading fix (peak_fix.py): per robot, the
+        # tick's narrowed wall event, its path and turn, and the filter's heading
+        if not hasattr(worker, "peak_fix"):
+            worker.peak_fix = {}
+        pf_params = peak_fix.params_from_cfg(cfg)
+        head = torch.atan2(torch.sin(particles[:, :, 2]).mean(dim = 1),
+                           torch.cos(particles[:, :, 2]).mean(dim = 1)).detach().cpu().numpy()
+        moves = torch.sqrt(x_local * x_local + y_local * y_local).detach().cpu().numpy()
+        dth_np = dtheta.detach().cpu().numpy()
+        w_np = walls_b.detach().cpu().numpy()
+        # plain Python lists (exact float32 -> float conversions, as float()
+        # of each element) and one tensor build at the end: the per-robot
+        # numpy/torch scalar indexing was most of this loop's cost
+        a_l, l_l = arena_ids.tolist(), locals_.tolist()
+        w_l, mv_l, dth_l, head_l = w_np.tolist(), moves.tolist(), dth_np.tolist(), head.tolist()
+        corr_l = [0.0] * n
+        for i in range(n):
+            a = a_l[i]; l = l_l[i]
+            trs = worker.peak_fix.setdefault(a, {})
+            tr = trs.get(l)
+            if tr is None:
+                tr = trs[l] = peak_fix.PeakHeadingTracker()
+            d_sides = [(1.0 / w - 1.0) if w > 0 else None for w in w_l[i][:WALL_SIZE]]
+            c = tr.step(int(worker.step_count.get(a, 0)), d_sides, mv_l[i], dth_l[i], head_l[i], pf_params)
+            if c is not None:
+                corr_l[i] = c
+        corr = torch.tensor(corr_l, dtype = torch.float32, device = device)
+        applied = corr != 0
+        if bool(applied.any()):
+            if getattr(cfg, "filter_err_log", False) and hasattr(worker, "snapshot"):
+                _log_heading_fix(worker, arena_ids, locals_, particles, corr, applied)
+            particles = particles.clone()
+            particles[:, :, 2] = particles[:, :, 2] + corr.unsqueeze(1)
+    if getattr(cfg, "filter_err_log", False) and hasattr(worker, "snapshot"):
+        _log_filter_error(worker, arena_ids, locals_, particles)
     if evidence_on:
         # The disclosure writer's source of truth: each robot's last DIRECT
         # sighting, recorded from the same seed/wall channels the filter just
@@ -701,6 +947,36 @@ def gather_split_state(worker, arena_ids, locals_, seeds_b, walls_b, cfg, rng, r
             a, l = int(arena_ids[i]), int(locals_[i])
             trio[i, 0], trio[i, 1], trio[i, 2] = evidence.homing_readout(worker, a, l, cfg)
         prop_b = torch.cat([prop_b, trio], dim = 1)
+    if getattr(cfg, "fix_path_proprio", False):
+        # config.py's fix_path_proprio (owner-approved 2026-10-23): path since the
+        # shared peak fix's last heading correction (spawn = 0), /FIX_PATH_UNIT,
+        # clamped. It is the observable renewal_oracle's own wall exit tests
+        # (`anchored`), from the same non-privileged receptions as peak_fix.
+        col = torch.zeros(n, 1, device = device)
+        trackers = getattr(worker, "peak_fix", {})
+        for i in range(n):
+            tr = trackers.get(int(arena_ids[i]), {}).get(int(locals_[i]))
+            if tr is not None:
+                col[i, 0] = min((tr.path - tr.last_fix_path) / FIX_PATH_UNIT, FIX_PATH_CLAMP)
+        prop_b = torch.cat([prop_b, col], dim = 1)
+    if getattr(cfg, "peak_obs_proprio", False) or getattr(cfg, "peak_servo", False):
+        # config.py's peak_obs_proprio (owner-approved 2026-10-25): the shared
+        # peak tracker's latest seed peak on the side heard now -- its offset
+        # from the seed line, /PEAK_OFFSET_UNIT (0 = no valid peak), and the
+        # path's angle off the wall now (rad, > 0 = away; that peak's segment
+        # angle corrected by the odometric turn since), clamped. Same
+        # non-privileged receptions as peak_fix. peak_servo alone computes the
+        # columns for the clone's wall formula; the actor then strips them
+        # before its first layer (kilobot_gnn._split_trunk).
+        col = torch.zeros(n, PEAK_OBS_COLS, device = device)
+        trackers = getattr(worker, "peak_fix", {})
+        for i in range(n):
+            tr = trackers.get(int(arena_ids[i]), {}).get(int(locals_[i]))
+            ro = tr.peak_readout() if tr is not None else None
+            if ro is not None:
+                col[i, 0] = max(ro[0], 1e-3) / PEAK_OFFSET_UNIT
+                col[i, 1] = max(-PEAK_ALPHA_CLAMP, min(PEAK_ALPHA_CLAMP, ro[1]))
+        prop_b = torch.cat([prop_b, col], dim = 1)
     return h_prev, prop_b
 
 
@@ -719,7 +995,42 @@ def _resolve_wall_seed_xy(worker, arena_ids, locals_, cfg, device, wall_seed_xy_
     return wall_seed_xy_unity
 
 
-def sample_split_event(seeds, walls, rows, valid, cfg, rng, wall_seed_xy = None):
+def _true_heading(worker, a, l):
+    snap = worker.snapshot(a)
+    node = None if snap is None else snap.get("node")
+    if node is None or l >= node.shape[0]:
+        return None
+    return math.atan2(float(node[l, 3]), float(node[l, 2]))
+
+
+def _log_heading_fix(worker, arena_ids, locals_, particles, corr, applied):
+    """DIAGNOSTIC (cfg.filter_err_log; reads true heading): each applied
+    displacement heading fix's true heading error before and after, summed
+    into the next FILTER_ERR line."""
+    acc = worker.__dict__.setdefault("_hfix", {"n": 0, "before": [], "after": []})
+    h = torch.atan2(torch.sin(particles[:, :, 2]).mean(dim = 1), torch.cos(particles[:, :, 2]).mean(dim = 1))
+    for i in torch.nonzero(applied).flatten().tolist():
+        th = _true_heading(worker, int(arena_ids[i]), int(locals_[i]))
+        if th is None:
+            continue
+        wrap = lambda x: (x + math.pi) % (2 * math.pi) - math.pi
+        acc["n"] += 1
+        acc["before"].append(abs(wrap(float(h[i]) - th)))
+        acc["after"].append(abs(wrap(float(h[i] + corr[i]) - th)))
+
+
+def _actor_heading_noise(cfg):
+    # The shared filter's per-tick heading noise. Default: the pinned
+    # HEADING_NOISE_SCALE (0: the exact-motion kinematics). Under wheel slip
+    # cfg.filter_heading_noise >= 0 lets the actor's filter model heading
+    # drift the way the renewal oracle's own filter does (phase 176).
+    if not getattr(cfg, "oracle_known_start_heading", False):
+        return None
+    h = float(getattr(cfg, "filter_heading_noise", -1.0))
+    return HEADING_NOISE_SCALE if h < 0.0 else h
+
+
+def sample_split_event(seeds, walls, rows, valid, cfg, rng, wall_seed_xy = None, return_peer = False):
     # One event per robot, drawn from a pool of every seed slot, every wall
     # side and every valid neighbour message, weighted by strength, with no
     # priority between kinds unless split_seed_weight_boost != 1.0. Real
@@ -772,7 +1083,7 @@ def sample_split_event(seeds, walls, rows, valid, cfg, rng, wall_seed_xy = None)
     # the actor's Tc, keeping only the strength column -- the BC tapes' peer
     # rows carried zeros there (oracle-driven tapes broadcast no beacon), so
     # any live beacon content is an input-distribution shift the motor trunk
-    # was never trained on (docs/tuning.md phase 168, driver D). The beacon
+    # was never trained on (docs/research/tuning.md phase 168, driver D). The beacon
     # still reaches the receiver's belief filter, which is the fusion point;
     # the senderId column (MESSAGE_SIZE) tells peer rows (>= 1) from wall-seed
     # rows (negative), whose real landmark positions must stay visible.
@@ -784,6 +1095,32 @@ def sample_split_event(seeds, walls, rows, valid, cfg, rng, wall_seed_xy = None)
                                  zeroed, actor_part)
 
     tc = torch.cat([actor_part, seed_part, wall_part], dim = 1)
+    if return_peer:
+        # The tick's drawn neighbour row for the shared peer fusion
+        # (belief.peer_ring_fuse): content + strength, zero unless the draw
+        # was a neighbour, and NOT zeroed by tc_peer_zero -- that hides the
+        # content from the network, never from the filter.
+        # The last column is the drawn row's senderId (robots: local index + 1;
+        # wall seeds negative; landmarks >= 100000), for the trainer's
+        # reception-attributed info credit (docs/research/credit_assignment_design.md 3a).
+        peer_full = torch.cat([neighbor_content, chosen_rows[:, MESSAGE_SIZE:MESSAGE_SIZE + 1]], dim = 1)
+        peer_event = torch.where(is_neighbor.unsqueeze(1), peer_full, torch.zeros_like(peer_full))
+        return tc, seed_part, wall_part, wall_seed_xy_part, peer_event
     return tc, seed_part, wall_part, wall_seed_xy_part
 
 
+def peer_once_ignored(worker, arena_ids, locals_, sender_id, cfg):
+    """(n,) bool: this tick's drawn sender is a robot whose claim the receiver has already fused, and
+    cfg.peer_once_ticks says to ignore it (listen-once, phase 181). Landmarks and wall seeds never count."""
+    once = int(getattr(cfg, "peer_once_ticks", 0))
+    out = torch.zeros(len(arena_ids), dtype = torch.bool)
+    if once == 0:
+        return out
+    store = worker.__dict__.setdefault("_peer_once", {})
+    for i, s in enumerate(sender_id.detach().cpu().tolist()):
+        if not 0 < s < 100000:
+            continue
+        a = int(arena_ids[i])
+        last = store.get((a, int(locals_[i]), int(s)))
+        out[i] = last is not None and (once < 0 or int(worker.step_count.get(a, 0)) - last < once)
+    return out

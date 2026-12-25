@@ -3,7 +3,7 @@
 These two Config constants are the kinematics the belief filter dead-reckons
 with; Unity's KilobotMovement.cs does not read them, so they are kept in sync by
 hand and go stale silently. This is the tool that produced the current values --
-config.py and docs/code-history.md both name it.
+config.py and docs/research/code-history.md both name it.
 
 Drives fixed motor commands, reads the true pose back off the snapshot channel,
 and solves for the speed and wheelbase that reproduce the observed motion.

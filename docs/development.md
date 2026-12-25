@@ -1,122 +1,122 @@
 # Development
 
-This covers setting up to work on the project the way it is currently developed: editing the Unity simulator and the Python training code, building the headless player, running the tests, and building the container.
+## Requirements
 
-## Prerequisites
+- Linux
+- Python 3.10
+- Unity 6000.4.8f1, only to build the simulator
+- An NVIDIA or AMD GPU for training, optional. Everything also runs on CPU, just slower.
 
-- Unity 6000.4.8f1, with the ML-Agents package (the project is pinned to release_23).
-- Python 3.10.
-- A C compiler toolchain is not needed; the Python side is pure PyTorch and friends.
-- A GPU is optional. CPU works for development and smoke tests. The learner can use an NVIDIA GPU (CUDA) or, with the right Torch build, an AMD GPU (ROCm). Evaluation always runs on CPU.
+## Python environment
 
-## Get the repository
+Install PyTorch for your platform first, then the rest from `python/`.
 
-```
-git clone <your-fork-or-repo-url>
-cd Kilobot-GNN
-```
-
-The clone includes the full Unity project, the Python code, the trained encoder (`data/image_encoder.pt`), and the Docker files.
-
-Two things are **not** in the clone, because both are reproducible: a 158 MB player and 679 MB of PNGs. Produce them before anything will run:
-
-**The headless player.** Build it without opening the editor:
-
-```
-<unity-editor> -batchmode -quit -nographics -projectPath . \
-    -executeMethod BuildPlayer.BuildLinux -logFile -
+```bash
+cd python
+pip install -r requirements.txt
 ```
 
-That writes `Builds/Kilobot.x86_64` and exits non-zero on failure. It is the same entry point CI would use.
+`requirements.txt` pins `mlagents-envs` to ML-Agents release 23, which must match the Unity package. If Python and
+the player fail their handshake at start-up, a version mismatch here is the usual cause. TensorBoard is optional
+and listed in the same file.
 
-**The target images.** Generate the formation pool from QuickDraw:
+## Building the players
 
+Python launches the simulator as a standalone Linux player. There are two builds, made from the repository root.
+
+```bash
+UNITY=/path/to/Unity/Hub/Editor/6000.4.8f1/Editor/Unity
+$UNITY -batchmode -quit -nographics -projectPath . -executeMethod BuildPlayer.BuildLinux -logFile -
+$UNITY -batchmode -quit -nographics -projectPath . -executeMethod BuildPlayer.BuildLinuxHeaded -logFile -
 ```
+
+The first writes `Builds/Kilobot.x86_64`, a server build with no renderer. Training, tests and scoring use it. The
+second writes `Builds/headed/Kilobot.x86_64`, a normal build with a window, used by `scripts/visualize.sh` and the
+harness's `--headed` flag. Set `KILOBOT_BUILD_PATH` to use a player somewhere else.
+
+Rebuild both after any change under `Assets/`. The number of arenas and the other runtime settings are read from
+environment variables when the scene starts, so changing them needs no rebuild.
+
+The players need an X display even when nothing is drawn. If the display changes while a player runs, for example
+when the screen sleeps or a monitor is switched, the player dies.
+
+To work on the simulator itself, open the project folder in Unity 6000.4.8f1. The scene is
+`Assets/Scenes/KilobotShapeTraining.unity`.
+
+## Target images
+
+The 2000 held-out shapes used for evaluation are in `data/val_formations/`, and the image encoder is
+`data/image_encoder.pt`. Training draws from a larger set generated from QuickDraw.
+
+```bash
 python data-prep/quickdraw_to_png.py --categories cat dog bicycle airplane tree \
     --max-total 50000 --output-dir data/formations
 ```
 
-Then verify the whole pipeline end to end:
+`data-prep/autoencoder_latent_search.ipynb` is the notebook that trained the encoder.
 
-```
-cd python && python tools/verify_unity_pipeline.py
-```
+## Checking that everything works
 
-## Python side
+From `python/`, this runs a set of end-to-end checks against the player.
 
-Create an environment and install the dependencies. From the repository root:
-
-```
-cd python
-python -m venv .venv && source .venv/bin/activate    # or conda, your choice
-pip install -r requirements.txt
-pip install "git+https://github.com/Unity-Technologies/ml-agents.git@release_23#subdirectory=ml-agents-envs"
+```bash
+python tools/verify_unity_pipeline.py
 ```
 
-The `mlagents-envs` version has to match the Unity ML-Agents package, which is why it is installed from the release_23 branch rather than from PyPI. If the communication handshake fails at startup, a version mismatch here is the first thing to check.
+The test suite takes about a minute and launches real players, since there is no simulator stub. With the players
+built, all 480 tests pass. One GPU floating-point assertion occasionally fails. Without a build, the player tests
+skip.
 
-Run the tests:
-
-```
+```bash
 python -m pytest tests -q
 ```
 
-Most are pure Python, but 26 launch a real Unity player -- there is no simulator
-stub. With a build present that is 256 passed; without one, 230 pass and 26 skip
-with the build command in the skip reason, so a fresh clone still gets a
-meaningful run before doing the Unity setup.
+A short smoke run checks that training starts and completes iterations.
 
-Run a smoke training loop against the player:
-
-```
-env KILOBOT_NUM_WORKERS=2 KILOBOT_NUM_ARENAS=9 KILOBOT_SMOKE=1 \
-    KILOBOT_DEVICE=cpu KILOBOT_FORMATIONS=../data/formations python launch.py
+```bash
+env KILOBOT_SMOKE=1 KILOBOT_ACTOR_TYPE=gru_split_observation KILOBOT_HEARTBEAT_TICKS=48 \
+    KILOBOT_NUM_ARENAS=2 python launch.py
 ```
 
-A healthy start prints `all N workers ready`, then iteration lines with a coverage value around 0.2. Coverage near zero at the first iteration means the encoder or the images did not load. The player's own output -- including its per-arena `SwarmManager arena 0: ... kilobots` line -- goes to `results/unity-logs/Player-<worker>.log`, not the console; set `KILOBOT_UNITY_LOG_DIR=""` to put it back on the console while debugging a player that will not start.
+For a quick look at a policy, `./scripts/visualize.sh ... --arenas 1 --ticks 4000` runs a single arena of about 41
+robots. Its score is too noisy to compare policies, but it shows whether something is broken.
 
-`docs/configuration.md` has the full set of run recipes.
+## Making changes
 
-To search for hyperparameters that train, install Optuna (`pip install optuna`) and use `sweep.py`. The workflow is in `docs/sweep.md`.
+For a Python change, run the tests and a smoke run. For a simulator change, rebuild both players, then run
+`tools/verify_unity_pipeline.py` and a smoke run.
 
-## Unity side
+New settings go in two places, a field in `Config` and the matching `KILOBOT_*` read in `launch.py`. A test fails
+if one is missing.
 
-Open the project folder in Unity 6000.4.8f1. The training scene is `Assets/Scenes/KilobotShapeTraining.unity`. The simulation scripts are in `Assets/Scripts/` and are described in `docs/code-overview.md`.
+Do not change the shared filter, the fusion rule or the oracle's defaults without re-measuring every reference
+number, since all of them depend on that code.
 
-If you change anything in the simulator, rebuild the headless player that Python and Docker use — the one-line `-executeMethod BuildPlayer.BuildLinux` command above, which writes to `Builds/Kilobot.x86_64` with its data folder at `Builds/Kilobot_Data/`. The Python side launches that binary by path; it does not talk to the editor. After rebuilding, rerun `tools/verify_unity_pipeline.py` to confirm the new build connects and the observation layout is unchanged.
+## Where output goes
 
-`scripts/watch_actor.sh` / `scripts/watch_oracle.sh` (`python/scripts/`) need a second, separate build: a normal, non-"Server Build" player, so it has a rendering pipeline at all. Build it to a different path than `Builds/Kilobot.x86_64` so it doesn't overwrite the headless training binary, and point `KILOBOT_BUILD_PATH` at it when running either script.
+Training writes to `results/tb/run_<timestamp>/` unless `KILOBOT_LOGDIR` says otherwise. The folder holds the
+TensorBoard logs, `ckpt.pt` (overwritten every `KILOBOT_CKPT_EVERY` iterations) and `actor_final.pt`. Player logs
+go to `results/unity-logs/Player-<n>.log`. Set `KILOBOT_UNITY_LOG_DIR=""` to send them to the console when a
+player won't start. `results/` is not tracked by git.
 
-The arena count is read from `KILOBOT_NUM_ARENAS` at scene start, so you do not need to rebuild to change how many arenas run.
-
-## The development loop
-
-For Python-only changes, edit the files in `python/`, run the tests, and run a smoke loop. Nothing else is needed.
-
-For simulator changes, edit the scripts in `Assets/Scripts/`, rebuild the headless player to `Builds/`, and then run a smoke loop to confirm Python still connects and the arenas spawn.
-
-Watch training in TensorBoard:
-
-```
+```bash
 tensorboard --logdir results/tb
 ```
 
-## Building the container
+Long runs are safest outside a terminal session, for example as a systemd user unit, so that closing the terminal
+doesn't kill them. Give runs that share a machine base ports at least 20 apart.
 
-The Docker image bundles the Python code, the player and the data, so it runs without Unity. Do the first-time setup above before building it -- the image copies `Builds/` and `data/` in, and neither is in the clone. Build from the repository root:
+## Docker
 
-```
+The Dockerfile builds an image with the Python code, the server player and the data, so a run needs no Unity
+install. Build the players and generate the images first, because the image copies `Builds/` and `data/`.
+
+```bash
 docker build -t kilobot-gnn .
+docker run --rm --gpus all -v "$(pwd)/results:/app/results" kilobot-gnn
 ```
 
-The image starts from an NVIDIA CUDA base and installs Torch, torch-geometric, and the matching `mlagents-envs`. The build arguments in `docs/configuration.md` let you retarget a different CUDA or Torch version.
-
-`entrypoint.sh` runs first inside the container. It checks that the player, encoder, and images are present, starts a virtual display (the headless Unity player needs an X display to attach to even with rendering disabled), reports the GPU if one is requested, and then launches the chosen mode. The README quickstart shows how to run the container for smoke, training, and evaluation.
-
-## Where outputs go
-
-Each run creates a folder under `KILOBOT_LOGDIR` (by default `results/tb/run_<timestamp>/`). That folder holds the TensorBoard logs, the periodic `ckpt.pt`, and the final `actor_final.pt`. `results/` is gitignored. When running in Docker, mount a host folder at `/app/results` if you want those to survive the container.
-
-## A note on the headless player in Docker
-
-The Unity Linux player links several system libraries and needs an X display at scene load, even when run with graphics disabled. The Dockerfile installs those libraries (including the GTK ones a bundled plugin pulls in) and the entrypoint provides a virtual display with Xvfb. If you replace the player with a build that uses different Unity packages and it fails to start in the container, the missing piece is usually another shared library; find it by running `ldd` against the player and its plugins inside the image, and add the matching package to the Dockerfile.
+`entrypoint.sh` checks the player and data are present, starts a virtual display with Xvfb and then runs
+`launch.py`. Configure the run with `-e KILOBOT_...` flags. The image predates the wheel-slip task, so pass the
+settings from `python/scripts/train_rl.sh` explicitly. If the player fails to start in the container, a missing
+shared library is the usual cause. Run `ldd` on the player inside the image to find it.

@@ -41,9 +41,11 @@ def architecture_meta(actor, meta=None):
     # every consumer of that meta (the eval's arch auto-detect) then built a
     # narrower actor than the checkpoint. Subtract exactly what the actor
     # itself says is appended (homing_proprio), by attribute.
-    from kilobot_gnn import SPLIT_TC_SIZE, SPLIT_ODOM_SIZE, HOMING_PROP_SIZE
+    from kilobot_gnn import SPLIT_TC_SIZE, SPLIT_ODOM_SIZE, HOMING_PROP_SIZE, FIX_PATH_SIZE, PEAK_OBS_SIZE
     up1_in = int(actor.up1.in_features) if hasattr(actor, "up1") else 0
-    base_in = up1_in - (HOMING_PROP_SIZE if getattr(actor, "homing_proprio", False) else 0)
+    base_in = up1_in - (HOMING_PROP_SIZE if getattr(actor, "homing_proprio", False) else 0) \
+        - (FIX_PATH_SIZE if getattr(actor, "fix_path_proprio", False) else 0) \
+        - (PEAK_OBS_SIZE if getattr(actor, "peak_obs_proprio", False) else 0)
     out.update({
         "z": Z,
         "action_size": ACTION_SIZE,
@@ -56,10 +58,17 @@ def architecture_meta(actor, meta=None):
         "use_oracle_head": bool(getattr(actor, "use_oracle_head", False)),
         "msg_head_prop_input": bool(getattr(actor, "msg_head_prop_input", False)),
         "homing_proprio": bool(getattr(actor, "homing_proprio", False)),
+        "fix_path_proprio": bool(getattr(actor, "fix_path_proprio", False)),
+        "peak_obs_proprio": bool(getattr(actor, "peak_obs_proprio", False)),
+        "peak_servo": bool(getattr(actor, "peak_servo", False)),
         "oracle_residual": float(getattr(actor, "oracle_residual", 0.0)),
         "oracle_residual_turn": float(getattr(actor, "oracle_residual_turn", 0.0)),
+        "oracle_head_form": str(getattr(actor, "oracle_form", "simple")),
         "up1_in_features": up1_in,
     })
+    # widths too, so a trainer checkpoint describes itself like a bc_offline one
+    from kilobot_gnn import widths_from_state_dict
+    out.update(widths_from_state_dict(actor.state_dict()))
     return out
 
 

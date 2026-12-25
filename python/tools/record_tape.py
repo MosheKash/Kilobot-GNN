@@ -66,6 +66,10 @@ def build_args(argv = None):
     ap.add_argument("--max-episode-steps", type = int, default = 18000)
     ap.add_argument("--use-turn-anchor", action = "store_true")
     ap.add_argument("--use-arrived-head", action = "store_true")
+    ap.add_argument("--fix-path-proprio", action = "store_true",
+                    help = "record config.py's fix_path_proprio column (+1 prop, appended last)")
+    ap.add_argument("--peak-obs-proprio", action = "store_true",
+                    help = "record config.py's peak_obs_proprio columns (+2 prop, after fix_path)")
     ap.add_argument("--swarm-rng", type = int, default = 0)
     ap.add_argument("--seed", type = int, default = 0)
     ap.add_argument("--device", default = "cuda")
@@ -121,6 +125,19 @@ def build_args(argv = None):
                     help = "cap the number of robot sequences kept (0 = keep all)")
     ap.add_argument("--min-len", type = int, default = 32,
                     help = "drop sequences shorter than this many decisions")
+    # The amended task (phase 175/176): which oracle teaches, and the wheel
+    # slip it is recorded under -- the same flags, with the same meaning, as
+    # tools/eval_closed_loop.py's, so a tape and an eval cell line up.
+    ap.add_argument("--oracle", choices = ["simple", "renewal"], default = "simple",
+                    help = "the teacher: simple_oracle.py (frozen, exact-motion) or "
+                           "renewal_oracle.py (the noisy-task oracle)")
+    ap.add_argument("--slip-bias", type = float, default = 0.0, help = "KILOBOT_SLIP_SIGMA_BIAS")
+    ap.add_argument("--slip-tick", type = float, default = 0.0, help = "KILOBOT_SLIP_SIGMA_TICK")
+    ap.add_argument("--slip-seed", type = int, default = 0, help = "KILOBOT_SLIP_SEED")
+    ap.add_argument("--motion-noise", type = float, default = 0.0, help = "belief.MOTION_NOISE")
+    ap.add_argument("--heading-noise", type = float, default = 0.0, help = "cfg.renewal_heading_noise")
+    ap.add_argument("--cfg", action = "append", default = [], metavar = "FIELD=VALUE",
+                    help = "override any existing Config field, as eval_closed_loop.py's --cfg")
     return ap.parse_args(argv)
 
 
@@ -151,6 +168,45 @@ def make_cfg(args):
     cfg.closed_form_arrival_dist = args.closed_form_dist
     cfg.closed_form_hybrid = args.closed_form_hybrid
     return cfg
+
+
+# renewal_oracle's state names onto the tape's BC_STATES slots (same roles:
+# reach a wall, the turn onto it, follow it, cross the arena, stopped).
+RENEWAL_STATE_ALIAS = {"seek_wall": "go_north", "turn": "turning", "edge_follow": "wall_following",
+                       "navigate": "navigating", "arrived": "arrived"}
+
+
+def apply_task_flags(cfg, args):
+    """The teacher and the noisy task, applied the way eval_closed_loop.py
+    applies them (slip exported before any player starts)."""
+    cfg.slip_sigma_bias = float(args.slip_bias)
+    cfg.slip_sigma_tick = float(args.slip_tick)
+    cfg.slip_seed = int(args.slip_seed)
+    cfg.motion_noise = float(args.motion_noise)
+    cfg.renewal_heading_noise = float(args.heading_noise)
+    for kv in args.cfg:
+        key, _, val = kv.partition("=")
+        if not hasattr(cfg, key):
+            raise SystemExit("--cfg: no Config field %r" % key)
+        cur = getattr(cfg, key)
+        if isinstance(cur, bool):
+            parsed = val.strip().lower() in ("1", "true", "yes", "on")
+        elif isinstance(cur, int):
+            parsed = int(val)
+        elif isinstance(cur, float):
+            parsed = float(val)
+        else:
+            parsed = val
+        setattr(cfg, key, parsed)
+        print("cfg override: %s = %r" % (key, parsed), flush = True)
+    os.environ["KILOBOT_SLIP_SIGMA_BIAS"] = repr(cfg.slip_sigma_bias)
+    os.environ["KILOBOT_SLIP_SIGMA_TICK"] = repr(cfg.slip_sigma_tick)
+    os.environ["KILOBOT_SLIP_SEED"] = str(cfg.slip_seed)
+    import belief as _belief_mod
+    _belief_mod.MOTION_NOISE = cfg.motion_noise
+    print("teacher: %s_oracle | slip: bias=%r tick=%r seed=%d | filter MOTION_NOISE=%r heading_noise=%r"
+          % (args.oracle, cfg.slip_sigma_bias, cfg.slip_sigma_tick, cfg.slip_seed,
+             cfg.motion_noise, cfg.renewal_heading_noise), flush = True)
 
 
 def main(argv = None):
@@ -188,9 +244,14 @@ def main(argv = None):
         args._use_oracle_head = bool(meta.get("use_oracle_head", False))
         args._oracle_residual = float(meta.get("oracle_residual", 0.05))
         args._oracle_residual_turn = float(meta.get("oracle_residual_turn", 0.0))
+        args._oracle_head_form = str(meta.get("oracle_head_form", "simple"))
+        args.fix_path_proprio = bool(meta.get("fix_path_proprio", args.fix_path_proprio))
+        args.peak_obs_proprio = bool(meta.get("peak_obs_proprio", args.peak_obs_proprio))
+        args._peak_servo = bool(meta.get("peak_servo", False))
         from kilobot_gnn import widths_from_state_dict
         args._widths = widths_from_state_dict(blob["actor"] if "actor" in blob else blob)
     cfg = make_cfg(args)
+    apply_task_flags(cfg, args)
     cfg.split_activation = args.activation or "relu"
     cfg.arrived_confidence_threshold = args.arrived_threshold
     cfg.arrived_release_threshold = args.arrived_release_threshold
@@ -204,6 +265,10 @@ def main(argv = None):
     cfg.use_oracle_head = bool(getattr(args, "_use_oracle_head", False))
     cfg.oracle_residual = float(getattr(args, "_oracle_residual", 0.05))
     cfg.oracle_residual_turn = float(getattr(args, "_oracle_residual_turn", 0.0))
+    cfg.oracle_head_form = str(getattr(args, "_oracle_head_form", "simple"))
+    cfg.fix_path_proprio = bool(args.fix_path_proprio)
+    cfg.peak_obs_proprio = bool(args.peak_obs_proprio)
+    cfg.peak_servo = bool(getattr(args, "_peak_servo", False))
     for _k, _v in getattr(args, "_widths", {}).items():
         setattr(cfg, "split_" + _k, _v)
 
@@ -277,11 +342,12 @@ def main(argv = None):
     warmup = int(args.oracle_warmup_ticks) if args.driver == "actor" else 0
     # During a warm-up the ORACLE drives, which is the ordinary bc_capture path
     # and needs no shadow at all; the hand-over below installs it.
-    cfg.motor_override = "none" if (args.driver == "actor" and warmup <= 0) else "simple_oracle"
-    trainer._bc_capture = cfg.motor_override == "simple_oracle"
-    restore = install_shadow_labeller() if (args.driver == "actor" and warmup <= 0) else None
+    teacher = "renewal_oracle" if args.oracle == "renewal" else "simple_oracle"
+    cfg.motor_override = "none" if (args.driver == "actor" and warmup <= 0) else teacher
+    trainer._bc_capture = cfg.motor_override == teacher
+    restore = install_shadow_labeller(args.oracle) if (args.driver == "actor" and warmup <= 0) else None
     if args.driver == "oracle" and args.motor_noise > 0:
-        restore = install_expert_noise(args.motor_noise)
+        restore = install_expert_noise(args.motor_noise, args.oracle)
         print("expert noise: executing the oracle's command + N(0, %.3f), labelling with the clean one"
               % args.motor_noise, flush = True)
     if warmup > 0:
@@ -316,7 +382,7 @@ def main(argv = None):
                 # uninformative belief exactly when its labels start to matter.
                 cfg.motor_override = "none"
                 trainer._bc_capture = False
-                restore = install_shadow_labeller()
+                restore = install_shadow_labeller(args.oracle)
                 print("  handing over to the actor at tick %d" % ticks, flush = True)
             buf = trainer.collect(policy, None,
                                   deterministic = (cfg.motor_override == "none"))
@@ -349,7 +415,7 @@ def main(argv = None):
              os.path.getsize(args.out) / 1e6), flush = True)
 
 
-def install_expert_noise(sigma):
+def install_expert_noise(sigma, oracle = "simple"):
     """Perturb what the oracle EXECUTES while labelling with what it MEANT.
 
     The distinction is the whole point: the executed motor moves the robot off
@@ -362,9 +428,14 @@ def install_expert_noise(sigma):
     Returns a callable that restores both patched functions.
     """
     import actor_io
-    import simple_oracle as SO
+    if oracle == "renewal":
+        import renewal_oracle as SO
+        name = "renewal_oracle_motors"
+    else:
+        import simple_oracle as SO
+        name = "simple_oracle_motors"
 
-    orig_motors = SO.simple_oracle_motors
+    orig_motors = getattr(SO, name)
     orig_act = actor_io.act
     clean = {}
 
@@ -390,17 +461,17 @@ def install_expert_noise(sigma):
                 d["bc_target"] = clean[key]
         return result
 
-    SO.simple_oracle_motors = noisy_motors
+    setattr(SO, name, noisy_motors)
     actor_io.act = act_clean_label
 
     def restore():
-        SO.simple_oracle_motors = orig_motors
+        setattr(SO, name, orig_motors)
         actor_io.act = orig_act
 
     return restore
 
 
-def install_shadow_labeller():
+def install_shadow_labeller(oracle = "simple"):
     """Label an ACTOR-driven rollout with what the oracle would have done.
 
     DAgger's one requirement is that the expert can be queried at states the
@@ -430,6 +501,14 @@ def install_shadow_labeller():
     import simple_oracle as SO
     from kilobot_gnn import SEED_SIZE, WALL_SIZE
 
+    # renewal_oracle (same call signature): the shared-event path only, under
+    # the belief_attr its bc_capture path uses, so a warm-up's cloud carries over
+    if oracle == "renewal":
+        import renewal_oracle as RO
+        teacher, shadow_attr = RO.renewal_oracle_motors, "renewal_belief"
+    else:
+        teacher, shadow_attr = SO.simple_oracle_motors, "simple_belief"
+
     orig_act = actor_io.act
 
     def act_and_label(buffer, policy, worker, decision_steps, cfg, rng, *a, **kw):
@@ -447,7 +526,7 @@ def install_shadow_labeller():
         # frozen pose. actor_io.act's own bc_capture path calls the oracle
         # before the same update for exactly this reason.
         #
-        # Shared event (docs/tuning.md phase 162): the tick has ONE ground-truth
+        # Shared event (docs/research/tuning.md phase 162): the tick has ONE ground-truth
         # event and act() owns its draw, so the shadow runs AFTER act() and
         # consumes worker._last_shared_event -- the same narrowed event the
         # actor's tc encodes. Running after act() reintroduces the frozen-pose
@@ -481,6 +560,8 @@ def install_shadow_labeller():
             walls = vector[:, 2 + SEED_SIZE:2 + SEED_SIZE + WALL_SIZE]
             wall_seed_xy = actor_io._resolve_wall_seed_xy(worker, arena_ids, locals_, cfg, device,
                                                           wall_seed_xy_unity)
+            if oracle == "renewal":
+                raise SystemExit("the renewal shadow needs cfg.oracle_shared_event")
             motors = SO.simple_oracle_motors(worker, arena_ids, locals_, walls, wall_seed_xy, cfg, rng,
                                              getattr(cfg, "_oracle_formation_pool", None),
                                              belief_attr = "simple_belief")
@@ -521,9 +602,9 @@ def install_shadow_labeller():
 
             _apply_odom(pre_odom)
             if event is not None:
-                motors = SO.simple_oracle_motors(worker, arena_ids, locals_, walls, wall_seed_xy,
-                                                 cfg, rng, getattr(cfg, "_oracle_formation_pool", None),
-                                                 belief_attr = "simple_belief", shared_event = event)
+                motors = teacher(worker, arena_ids, locals_, walls, wall_seed_xy,
+                                 cfg, rng, getattr(cfg, "_oracle_formation_pool", None),
+                                 belief_attr = shadow_attr, shared_event = event)
                 for i in range(int(arena_ids.shape[0])):
                     a_id = int(arena_ids[i]); l = int(locals_[i])
                     arrived = getattr(worker, "simple_state", {}).get(a_id, {}).get(l) == "arrived"
@@ -560,7 +641,8 @@ def _pack_block(buf, state_index):
         tc.append(d["transmission"].detach().cpu().numpy())
         prop.append(d["prop"].detach().cpu().numpy())
         tgt.append(d["bc_target"].detach().cpu().numpy())
-        state.append(state_index.get(d.get("oracle_state"), -1))
+        st = d.get("oracle_state")
+        state.append(state_index.get(RENEWAL_STATE_ALIAS.get(st, st), -1))
         at = d.get("arrived_target")
         arrived.append(0.0 if at is None else float(at.reshape(-1)[0]))
         arrived_valid.append(at is not None)

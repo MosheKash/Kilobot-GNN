@@ -10,6 +10,45 @@ from graph_batch import build_critic_batch
 from gae import compute_gae
 
 
+class DecisionRow:
+    """One unpacked GRU decision, served from its worker's packed columns.
+
+    parallel.unpack_buffer used to build a dict of ~9 tensor views per
+    decision: measured 5.2 KB of object overhead each against ~0.8 KB of data
+    (pp_02), i.e. most of the learner's memory. This reads the same values out
+    of the shared columns on access, so `d["prop"]` / `d.get("stop")` behave as
+    before, and ppo._stack_decisions gathers whole columns at once.
+    """
+    __slots__ = ("cols", "row", "step_index", "local")
+
+    def __init__(self, cols, row, step_index, local):
+        self.cols, self.row, self.step_index, self.local = cols, row, step_index, local
+
+    def __getitem__(self, key):
+        if key == "step_index":
+            return self.step_index
+        if key == "local":
+            return self.local
+        if key == "prev_db":
+            return None
+        return self.cols[key][self.row]
+
+    def get(self, key, default = None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def __contains__(self, key):
+        return key in ("step_index", "local", "prev_db") or key in self.cols
+
+    def keys(self):
+        return ["step_index", "local", "prev_db"] + list(self.cols)
+
+    def moved(self, step_offset):
+        return DecisionRow(self.cols, self.row, self.step_index + step_offset, self.local)
+
+
 class RolloutBuffer:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -20,7 +59,7 @@ class RolloutBuffer:
         self.returns = []
 
     def add_step(self, arena_id, env_step, node, edge_index, edge_attr, z,
-                 traj_id, reward, term, cut, is_decision):
+                 traj_id, reward, term, cut, is_decision, info_reward = None):
         self.steps.append({
             "arena_id": arena_id,
             "env_step": env_step,
@@ -32,11 +71,12 @@ class RolloutBuffer:
             "reward": reward,
             "term": term,
             "cut": cut,
-            "is_decision": is_decision
+            "is_decision": is_decision,
+            "info_reward": info_reward
         })
         return len(self.steps) - 1
 
-    def add_decision(self, step_index, local, z, seed, transmission, prev_db, action, old_log_prob, bc_target=None, prev_hidden=None, prop=None, arrived_target=None, was_turning=False, oracle_state=None):
+    def add_decision(self, step_index, local, z, seed, transmission, prev_db, action, old_log_prob, bc_target=None, prev_hidden=None, prop=None, arrived_target=None, was_turning=False, oracle_state=None, stop=None, teacher_motor=None, teacher_stop=None, teacher_driven=None):
         self.decisions.append({
             "step_index": step_index,
             "local": local,
@@ -51,7 +91,15 @@ class RolloutBuffer:
             "prop": prop,
             "arrived_target": arrived_target,
             "was_turning": was_turning,
-            "oracle_state": oracle_state
+            "oracle_state": oracle_state,
+            "stop": stop,   # config.stop_sampled's hold sample (1/0); None when off
+            # config.teacher_ckpt's labels (teacher.py): the teacher's motor
+            # pre-activation (2) and arrival decision (1/0); None when off
+            "teacher_motor": teacher_motor,
+            "teacher_stop": teacher_stop,
+            # config.teacher_drive_p0: 1 when the teacher drove this decision
+            # (PPO's surrogate skips it); None when teacher-driven collection is off
+            "teacher_driven": teacher_driven
         })
 
     def _old_values(self, critic):
@@ -125,6 +173,40 @@ class RolloutBuffer:
                 _, si, local = items[idx]
                 self.advantages[si][local] = adv[idx]
                 self.returns[si][local] = ret[idx]
+
+    def decision_message_returns(self, return_terms = False):
+        """Per decision: the information credit its MESSAGE earned
+        (docs/research/credit_assignment_design.md 3b) -- the sum of the robot's
+        info_reward over the ticks after the decision up to and including its
+        next decision, i.e. while that decision's broadcast was on air (a
+        transmission reaches receivers the tick after it is set and stays until
+        the next decision replaces it). Immediate credit: no gamma, no GAE.
+        Zeros when no step carries an info_reward. return_terms: also the
+        per-decision list of the per-tick values summed (for offline clip
+        studies)."""
+        out = torch.zeros(len(self.decisions))
+        terms = [[] for _ in self.decisions]
+        if not any(s.get("info_reward") is not None for s in self.steps):
+            return (out, terms) if return_terms else out
+        dec_at = {(d["step_index"], d["local"]): i for i, d in enumerate(self.decisions)}
+        groups = {}
+        for si in range(len(self.steps)):
+            traj = self.steps[si]["traj_id"]
+            for local in range(traj.shape[0]):
+                groups.setdefault(int(traj[local]), []).append((self.steps[si]["env_step"], si, local))
+        for key in groups:
+            on_air = None
+            for _, si, local in sorted(groups[key]):
+                info = self.steps[si].get("info_reward")
+                if on_air is not None and info is not None:
+                    v = float(info[local])
+                    out[on_air] += v
+                    if return_terms and v != 0.0:
+                        terms[on_air].append(v)
+                d = dec_at.get((si, local))
+                if d is not None:
+                    on_air = d
+        return (out, terms) if return_terms else out
 
     def decision_advantages(self):
         out = []

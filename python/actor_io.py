@@ -69,7 +69,7 @@ def scripted_motors(node_b, mode, force_motor, assigned_dir = None, stopped_mask
         hn = h / (h.norm(dim=1, keepdim=True) + 1e-6)
         gn = g / (g.norm(dim=1, keepdim=True) + 1e-6)
         # Un-negated: verified against real Unity, not a Python model of
-        # KilobotMovement's turnRate formula. See docs/code-history.md.
+        # KilobotMovement's turnRate formula. See docs/research/code-history.md.
         cross = hn[:, 0] * gn[:, 1] - hn[:, 1] * gn[:, 0]
         dot = (hn * gn).sum(dim=1)
         # This reacquire magnitude and the proportional gain k below are
@@ -78,7 +78,7 @@ def scripted_motors(node_b, mode, force_motor, assigned_dir = None, stopped_mask
         # anything re-evaluates it. A gain tuned for frequent re-evaluation
         # overshoots and settles into bounded oscillation instead of converging.
         # Both were swept together over many starting headings at the real held
-        # interval. See docs/code-history.md.
+        # interval. See docs/research/code-history.md.
         REACQUIRE_TURN = 0.45
         turn = torch.where(dot < 0,
                            torch.where(cross >= 0, torch.full_like(cross, REACQUIRE_TURN), torch.full_like(cross, -REACQUIRE_TURN)),
@@ -263,6 +263,17 @@ def _drive_simple_oracle(worker, arena_ids, locals_, walls, cfg, rng, device,
             actions[i, :MESSAGE_SIZE] = 0.0
             if b is not None:
                 actions[i, 0], actions[i, 1], actions[i, 2] = b[0], b[1], b[2]
+        # DIAGNOSTIC (renewal_comm_ceiling): every robot broadcasts its TRUE
+        # position, conf 0.999, flagged in slot 8 (CEILING_FLAG) -- an upper
+        # bound on what local messages could carry; never a real comparison.
+        if cfg.motor_override == "renewal_oracle" and getattr(cfg, "renewal_comm_ceiling", "off") != "off":
+            from simple_oracle import _true_pose
+            from belief import ARENA_HALF as _AH
+            tp, _deg = _true_pose(worker, a, l)
+            actions[i, :MESSAGE_SIZE] = 0.0
+            if tp is not None:
+                actions[i, 0], actions[i, 1], actions[i, 2] = float(tp[0]) / _AH, float(tp[1]) / _AH, 0.999
+                actions[i, MESSAGE_SIZE - 1] = -1.0
     actions[:, MESSAGE_SIZE:] = motor
 
 
@@ -499,7 +510,7 @@ def _write_claim_broadcast(action_row, worker, a, l, arrived):
 def _arrival_gate_protection(worker, cfg, a, l, fire):
     """Persistence + anchoring protection on a NEW arrival-latch transition.
 
-    Where the measured failure lives (docs/tuning.md phase 168, the with-comms
+    Where the measured failure lives (docs/research/tuning.md phase 168, the with-comms
     eval decomposition): a freshly fused peer ring both inflates the filter's
     conf and biases its mean, and the closed-form gate fires terminally on the
     inflated conf while the mean is still off -- with comms live, 0.49 of
@@ -541,7 +552,7 @@ def _arrival_gate_protection(worker, cfg, a, l, fire):
 
 
 def _arrived_head_gate(worker, policy, cfg, a, l, idx, closed_form = None,
-                       prop_dist = None, prop_conf = None):
+                       prop_dist = None, prop_conf = None, sampled_hold = None):
     """Whether the actor's arrival rule has switched this robot off.
 
     config.py's own use_arrived_head has the full rationale for the learned
@@ -583,6 +594,10 @@ def _arrived_head_gate(worker, policy, cfg, a, l, idx, closed_form = None,
     parked on a latch their own current belief would refuse, broadcasting a
     position they no longer hold under beacon_arrived_only, and unrecoverable.
     Off (the default) keeps the historical terminal behaviour bit-for-bit.
+
+    sampled_hold (cfg.stop_sampled, stochastic decisions only) replaces the
+    learned-head test with act()'s Bernoulli sample: non-terminal, so this
+    decision's hold is exactly the sample whatever the previous one was.
     """
     if cfg.motor_override != "none":
         return False
@@ -640,7 +655,9 @@ def _arrived_head_gate(worker, policy, cfg, a, l, idx, closed_form = None,
         if policy.actor.head_arrived is None:
             return False
         p_arrived = torch.sigmoid(policy.actor._arrived_logit[idx]).item()
-        if already_off:
+        if sampled_hold is not None:
+            still_off = bool(sampled_hold)
+        elif already_off:
             still_off = True if release <= 0.0 else (p_arrived >= release)
         else:
             still_off = p_arrived > cfg.arrived_confidence_threshold
@@ -648,7 +665,7 @@ def _arrived_head_gate(worker, policy, cfg, a, l, idx, closed_form = None,
                 still_off = _arrival_gate_protection(worker, cfg, a, l, True)
     worker.arrived_switched_off.setdefault(a, {})[l] = still_off
     # The False->True latch transition, consumed one tick later by
-    # trainer._record_snapshots' stop bonus (docs/tuning.md phase 164):
+    # trainer._record_snapshots' stop bonus (docs/research/tuning.md phase 164):
     # conditionally paid on the robot's TRUE distance to its own assigned
     # target, so a gate false positive buys nothing. Only reachable in
     # actor-driving modes (the early return above), and only when the
@@ -714,6 +731,7 @@ def act(buffer, policy, worker, decision_steps, cfg, rng, deterministic = False,
 
     actor_type = cfg.actor_type
     split_obs_actor = actor_type == "gru_split_observation"
+    stop_hold = None    # config.stop_sampled's per-robot sample, set below
     gru = actor_type == "gru"
 
     # seed visibility is read from the raw seed slice for every actor, before any
@@ -757,15 +775,20 @@ def act(buffer, policy, worker, decision_steps, cfg, rng, deterministic = False,
         # isn't one of the near-corner exceptions -- both of which
         # sample_split_event already handles as "this signal doesn't exist here."
         wall_seed_xy = _resolve_wall_seed_xy(worker, arena_ids, locals_, cfg, device, wall_seed_xy_unity)
-        tc_b, seed_narrowed, wall_narrowed, wall_seed_xy_narrowed = sample_split_event(
-            seeds, walls, rows, valid, cfg, rng, wall_seed_xy = wall_seed_xy)
+        tc_b, seed_narrowed, wall_narrowed, wall_seed_xy_narrowed, peer_event = sample_split_event(
+            seeds, walls, rows, valid, cfg, rng, wall_seed_xy = wall_seed_xy, return_peer = True)
+        if int(getattr(cfg, "peer_once_ticks", 0)) != 0 and getattr(cfg, "peer_once_deaf", False):
+            from observation import peer_once_ignored
+            ign = peer_once_ignored(worker, arena_ids, locals_, peer_event[:, MESSAGE_SIZE + 1], cfg).to(tc_b.device)
+            tc_b = tc_b.clone()
+            tc_b[ign, :MESSAGE_SIZE] = 0.0
         if getattr(cfg, "oracle_shared_event", False):
             # THE tick's single event, stashed for consumers that run outside
             # act() but must observe the same reception -- today only
             # record_tape's DAgger shadow labeller (post-act, odometry
             # restored). A Kilobot has one IR receiver: there is one event per
             # tick, and whoever queries the expert must query it about THIS
-            # event, not a second draw of it (docs/tuning.md phase 162).
+            # event, not a second draw of it (docs/research/tuning.md phase 162).
             worker._last_shared_event = (seed_narrowed, wall_narrowed, wall_seed_xy_narrowed)
         # True heading is no longer read here at all
         # -- confirmed directly as a genuine, unintentional privileged-
@@ -780,7 +803,7 @@ def act(buffer, policy, worker, decision_steps, cfg, rng, deterministic = False,
         _inject_cold_starts(worker, cfg, arena_ids, locals_, rng)
         h_prev, prop_b = gather_split_state(worker, arena_ids, locals_, seed_narrowed, wall_narrowed,
                                             cfg, rng, rows = rows, valid = valid, wall_seed_xy = wall_seed_xy_narrowed,
-                                            arrived_claim = arrived_claim)
+                                            arrived_claim = arrived_claim, peer_event = peer_event)
         # The oracle's own terminal arrival condition, computed closed-form from
         # this tick's filter read-out rather than fitted (kilobot_gnn.
         # closed_form_arrived). One tensor for the whole batch; the gate latches
@@ -788,10 +811,21 @@ def act(buffer, policy, worker, decision_steps, cfg, rng, deterministic = False,
         # (cfg.closed_form_arrival_dist): the actor's own filter under-reports
         # closeness, so tau_v alone stops almost nobody.
         cf_dist = getattr(cfg, "closed_form_arrival_dist", 0.0) or cfg.tau_v
-        cf_arrived = (closed_form_arrived(prop_b, cf_dist)
+        cf_arrived = (closed_form_arrived(prop_b, cf_dist,
+                                          mean_dist = bool(getattr(cfg, "closed_form_mean_dist", False)))
                       if getattr(cfg, "use_closed_form_arrived", False) else None)
         action, env_action, log_prob, h_new = policy.act_batch_split(
             tc_b, prop_b, h_prev, deterministic=deterministic)
+        # config.stop_sampled: the stop decision as a sampled action of the
+        # stochastic policy, its log-prob part of the joint one PPO scores.
+        stop_hold = None
+        if (getattr(cfg, "stop_sampled", False) and not deterministic
+                and cfg.motor_override == "none" and policy.actor.head_arrived is not None):
+            stop_logit = policy.actor._arrived_logit.squeeze(-1)
+            u = torch.rand(stop_logit.shape, generator = rng, device = rng.device).to(stop_logit.device)
+            stop_hold = (u < torch.sigmoid(stop_logit)).float()
+            log_prob = log_prob + torch.where(stop_hold > 0.5, torch.nn.functional.logsigmoid(stop_logit),
+                                              torch.nn.functional.logsigmoid(-stop_logit))
     elif gru:
         h_prev, prop_b, raw_path = gather_gru_state(worker, arena_ids, locals_, cfg)
         action, env_action, log_prob, h_new = policy.act_batch_gru(
@@ -835,7 +869,7 @@ def act(buffer, policy, worker, decision_steps, cfg, rng, deterministic = False,
         # cfg.oracle_shared_event: the draw just above IS the tick's single
         # physical reception -- hand the oracle the same narrowed event the
         # stored tc encodes, so the (input, label) pair is consistent by
-        # construction (docs/tuning.md phase 162).
+        # construction (docs/research/tuning.md phase 162).
         shared_event = None
         if getattr(cfg, "oracle_shared_event", False):
             shared_event = (seed_narrowed, wall_narrowed, wall_seed_xy_narrowed)
@@ -867,8 +901,22 @@ def act(buffer, policy, worker, decision_steps, cfg, rng, deterministic = False,
     # (oracle BC, control probe) that is the scripted command, not the policy's
     # sample; the odometry trackers dead-reckon from last_motor, so recording the
     # policy's unexecuted sample there corrupts every proprioception input in
-    # those modes (see docs/tuning.md).
+    # those modes (see docs/research/tuning.md).
     executed_motor = executed_motors(env_action, scripted)
+    # config.teacher_ckpt (teacher.py): the frozen teacher's labels for this
+    # batch, on the same tc/prop the student just read; None when off.
+    teacher_motor = teacher_stop = teacher_driven = None
+    if split_obs_actor and getattr(cfg, "teacher_ckpt", "") and cfg.motor_override == "none":
+        import teacher
+        teacher_motor, teacher_stop = teacher.teacher_labels(worker, cfg, arena_ids, locals_, tc_b, prop_b, active)
+        # config.teacher_drive_p0: teacher-driven collection -- the robots
+        # drawn this rollout execute the teacher's motor and stop instead of
+        # the student's sample; flagged so PPO's surrogate skips them.
+        teacher_driven = teacher.drive_mask(worker, cfg, arena_ids, locals_, rng, deterministic)
+        if teacher_driven is not None and bool(teacher_driven.any()):
+            env_action, stop_hold = teacher.drive_actions(env_action, stop_hold, teacher_motor, teacher_stop,
+                                                          teacher_driven)
+            executed_motor = executed_motors(env_action, scripted)
 
     # ── record one buffer entry per active decider ────────────────────────
     for idx in range(n):
@@ -888,7 +936,9 @@ def act(buffer, policy, worker, decision_steps, cfg, rng, deterministic = False,
         if split_obs_actor:
             stopped = _arrived_head_gate(worker, policy, cfg, a, l, idx, closed_form = cf_arrived,
                                          prop_dist = float(prop_b[idx, PROP_DIST_T]),
-                                         prop_conf = float(prop_b[idx, PROP_CONF_POS]))
+                                         prop_conf = float(prop_b[idx, PROP_CONF_POS]),
+                                         sampled_hold = (None if stop_hold is None
+                                                         else float(stop_hold[idx])))
         # config.belief_comms_learned: with belief_comms on but the beacon
         # NOT hard-written here, the policy's own message-head outputs are
         # what receivers' filters fuse (reward.belief_errors /
@@ -1019,6 +1069,11 @@ def act(buffer, policy, worker, decision_steps, cfg, rng, deterministic = False,
                 # that the coordinator which used to supply stopped_mask is gone
                 arrived_now = getattr(worker, "simple_state", {}).get(a, {}).get(l) == "arrived"
             _write_claim_broadcast(actions[idx], worker, a, l, arrived_now)
+        if getattr(cfg, "msg_silent", False):
+            # EVAL ONLY (E0's "silent" setting): no robot broadcasts any
+            # content -- after every writer above, so the policy's head, the
+            # honest override and the protocols are all silenced alike
+            actions[idx][0:MESSAGE_SIZE] = 0.0
         snap = worker.snapshot(a)
         valid_snap = snap is not None and "step_index" in snap and l < snap["node"].shape[0]
         bc_t = scripted[idx].detach() if (bc_capture and scripted is not None) else None
@@ -1088,7 +1143,11 @@ def act(buffer, policy, worker, decision_steps, cfg, rng, deterministic = False,
                                     tc_b[idx].detach(), None, action[idx].detach(), log_prob[idx].detach(),
                                     bc_target=bc_t, prev_hidden=h_prev[idx].detach().clone(),
                                     prop=prop_b[idx].detach().clone(), arrived_target=arrived_t,
-                                    was_turning=was_turning, oracle_state=oracle_state)
+                                    was_turning=was_turning, oracle_state=oracle_state,
+                                    stop=None if stop_hold is None else stop_hold[idx].detach().cpu(),
+                                    teacher_motor=None if teacher_motor is None else teacher_motor[idx],
+                                    teacher_stop=None if teacher_stop is None else teacher_stop[idx],
+                                    teacher_driven=None if teacher_driven is None else teacher_driven[idx].float())
         elif gru:
             worker.hidden[a][l] = h_new[idx].detach().clone()
             worker.last_motor[a][l] = executed_motor[idx].detach().clone()

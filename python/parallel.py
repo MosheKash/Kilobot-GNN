@@ -15,7 +15,7 @@ import pickle
 import multiprocessing as mp
 import torch
 
-from buffer import RolloutBuffer
+from buffer import RolloutBuffer, DecisionRow
 from ppo import ppo_update
 from metrics import Logger
 from trainer import check_startup_coverage, conf_bonus_schedule
@@ -23,6 +23,7 @@ from trainer import shaping_schedule
 from metrics import rollout_stats, aggregate_payloads, tb_view
 from checkpoint import save_checkpoint, export_actor
 from kilobot_gnn import DB_ROW_SIZE
+from teacher import run_teacher_beta, run_teacher_drive_p
 
 
 def _pack_decisions(decisions):
@@ -44,6 +45,13 @@ def _pack_decisions(decisions):
     if gru:
         out["prev_hidden"] = torch.stack([d["prev_hidden"] for d in decisions])
         out["prop"] = torch.stack([d["prop"] for d in decisions])
+    if decisions[0].get("stop") is not None:
+        out["stop"] = torch.stack([d["stop"] for d in decisions])
+    if decisions[0].get("teacher_motor") is not None:
+        out["teacher_motor"] = torch.stack([d["teacher_motor"] for d in decisions])
+        out["teacher_stop"] = torch.stack([d["teacher_stop"] for d in decisions])
+    if decisions[0].get("teacher_driven") is not None:
+        out["teacher_driven"] = torch.stack([d["teacher_driven"] for d in decisions])
     return out
 
 
@@ -66,6 +74,11 @@ def pack_buffer(buffer):
             "is_decision": torch.cat([st["is_decision"] for st in steps]),
             "arena_id": torch.tensor([st["arena_id"] for st in steps]),
             "env_step": torch.tensor([st["env_step"] for st in steps]),
+            # the phase-176 information credit (buffer.decision_message_returns);
+            # None on every step when info_reward is off
+            "info_reward": (torch.cat([st["info_reward"] if st.get("info_reward") is not None
+                                       else torch.zeros_like(st["reward"]) for st in steps])
+                            if any(st.get("info_reward") is not None for st in steps) else None),
             "decisions": _pack_decisions(buffer.decisions)}
 
 
@@ -86,17 +99,27 @@ def unpack_buffer(packed, cfg):
         z = packed["z"]
         arena = packed["arena_id"].tolist()
         env_step = packed["env_step"].tolist()
+        info = packed.get("info_reward")
+        info = torch.split(info, m_sizes) if info is not None else [None] * s
         for i in range(s):
             buf.steps.append({"arena_id": arena[i], "env_step": env_step[i],
                               "node": node[i], "edge_index": ei[i], "edge_attr": ea[i],
                               "z": z[i], "traj_id": traj[i], "reward": rew[i],
-                              "term": term[i], "cut": cut[i], "is_decision": dec[i]})
+                              "term": term[i], "cut": cut[i], "is_decision": dec[i],
+                              "info_reward": info[i]})
     pd = packed["decisions"]
     if pd["D"] > 0:
         db_parts = torch.split(pd["prev_db"], pd["db_sizes"].tolist(), dim=0)
         si = pd["step_index"].tolist()
         loc = pd["local"].tolist()
         gru = "prev_hidden" in pd
+        if gru:
+            # buffer.DecisionRow: one small row object per decision over the
+            # packed columns, instead of a dict of tensor views (pp_02)
+            cols = {k: pd[k] for k in ("z", "seed", "transmission", "action", "old_log_prob",
+                                       "prev_hidden", "prop", "stop", "teacher_motor", "teacher_stop", "teacher_driven") if k in pd}
+            buf.decisions = [DecisionRow(cols, j, si[j], loc[j]) for j in range(pd["D"])]
+            return buf
         for j in range(pd["D"]):
             dec = {"step_index": si[j], "local": loc[j],
                    "z": pd["z"][j], "seed": pd["seed"][j],
@@ -106,6 +129,13 @@ def unpack_buffer(packed, cfg):
             if gru:
                 dec["prev_hidden"] = pd["prev_hidden"][j]
                 dec["prop"] = pd["prop"][j]
+            if "stop" in pd:
+                dec["stop"] = pd["stop"][j]
+            if "teacher_motor" in pd:
+                dec["teacher_motor"] = pd["teacher_motor"][j]
+                dec["teacher_stop"] = pd["teacher_stop"][j]
+            if "teacher_driven" in pd:
+                dec["teacher_driven"] = pd["teacher_driven"][j]
             buf.decisions.append(dec)
     return buf
 
@@ -114,15 +144,19 @@ def merge_buffers(parts, cfg):
     merged = RolloutBuffer(cfg)
     step_offset = 0
     traj_offset = 0
-    for steps, decisions in parts:
+    for w, (steps, decisions) in enumerate(parts):
         local_max = 0
         for s in steps:
             s2 = dict(s)
+            s2["worker"] = w        # arena ids repeat across workers; (worker, arena) is unique
             s2["traj_id"] = s["traj_id"] + traj_offset
             if s["traj_id"].numel() > 0:
                 local_max = max(local_max, int(s["traj_id"].max()))
             merged.steps.append(s2)
         for d in decisions:
+            if isinstance(d, DecisionRow):
+                merged.decisions.append(d.moved(step_offset))
+                continue
             d2 = dict(d)
             d2["step_index"] = d["step_index"] + step_offset
             merged.decisions.append(d2)
@@ -163,6 +197,9 @@ def build_stats(ppo_logs, payloads, timings, dt, t_collect, t_ppo, total_steps):
              "time/collect_sec": t_collect,
              "time/ppo_sec": t_ppo}
     stats.update(rollout_stats(aggregate_payloads(payloads)))
+    for key, v in ppo_logs.items():
+        if key.startswith("teacher_"):     # config.teacher_ckpt's curve (teacher.py)
+            stats["teacher/" + key[len("teacher_"):]] = v
     if len(timings) > 0:
         stats["time/worker_step_max"] = max(t["step"] for t in timings)
         stats["time/worker_act_max"] = max(t["act"] for t in timings)
@@ -212,6 +249,8 @@ def worker_loop(worker_id, cfg, in_q, out_q):
                 policy.load_state_dict(payload["policy"])
                 cfg.belief_conf_bonus = payload.get("belief_conf_bonus", getattr(cfg, "belief_conf_bonus", 0.0))
                 cfg.reward_shaping = payload.get("reward_shaping", getattr(cfg, "reward_shaping", 0.0))
+                if "teacher_drive_p" in payload:
+                    cfg.teacher_drive_p = payload["teacher_drive_p"]
             else:
                 policy.load_state_dict(payload)
             buffer = trainer.collect(policy, None)
@@ -273,8 +312,11 @@ class ParallelTrainer:
                 self.cfg.belief_conf_bonus = conf_bonus_schedule(bonus0, bonus_iters, it)
                 self.cfg.reward_shaping = shaping_schedule(shaping0, iterations, it)
                 state = {k: v.detach().cpu() for k, v in policy.state_dict().items()}
-                blob = pickle.dumps({"policy": state, "belief_conf_bonus": self.cfg.belief_conf_bonus,
-                                     "reward_shaping": self.cfg.reward_shaping})
+                payload = {"policy": state, "belief_conf_bonus": self.cfg.belief_conf_bonus,
+                           "reward_shaping": self.cfg.reward_shaping}
+                if getattr(self.cfg, "teacher_drive_p0", 0.0) > 0.0:   # config.teacher_drive_p0 (teacher.py)
+                    payload["teacher_drive_p"] = run_teacher_drive_p(self.cfg, iterations, it)
+                blob = pickle.dumps(payload)
                 for q in self.in_qs:
                     q.put(blob)
 
@@ -309,7 +351,8 @@ class ParallelTrainer:
                 buffer = merge_buffers(parts, self.cfg)
                 del parts
                 t1 = time.time()
-                ppo_logs = ppo_update(policy, critic, actor_opt, critic_opt, buffer, self.cfg)
+                ppo_logs = ppo_update(policy, critic, actor_opt, critic_opt, buffer, self.cfg,
+                                      **run_teacher_beta(self.cfg, iterations, it))
                 del buffer
                 t_ppo = time.time() - t1
                 dt = time.time() - t0

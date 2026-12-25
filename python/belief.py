@@ -56,7 +56,7 @@ SEED_SIZE = len(SEED_LAYOUTS["corners"])
 # and the corrected generator reused, so its state advances across calls.
 # Rebuilding it each time would reseed the identical sequence and quietly
 # destroy the particle diversity the filter depends on. Prints once, the first
-# time a mismatch is actually caught. See docs/code-history.md.
+# time a mismatch is actually caught. See docs/research/code-history.md.
 _matched_generator_cache = {}
 _mismatch_reported = False
 def _matched_generator(generator, device):
@@ -106,7 +106,7 @@ WALL_VAL = [1.0 - WALL_SEED_INSET, 1.0 - WALL_SEED_INSET,
 # Enough particles that resampling noise cannot move the unmeasured axis. A
 # single-axis (wall) reading fused against a drifted prior produces a random
 # jump in the axis the measurement says nothing about, and that jump shrinks
-# with particle count. See docs/code-history.md.
+# with particle count. See docs/research/code-history.md.
 BELIEF_PARTICLES = 256
 BELIEF_FEATURES = 11
 # Extra width belief_read returns when called with target= set (the relative
@@ -138,7 +138,7 @@ LOCALIZED_CONF_THRESHOLD = 0.4  # conf_pos above this counts as "localized" for 
 # that cleared this bar. The heading direction is a circular mean, and dividing
 # by a small r amplifies sampling noise into a wildly varying direction. A
 # defensive backstop that should not trigger while HEADING_NOISE_SCALE is 0, and
-# not swept. See docs/code-history.md.
+# not swept. See docs/research/code-history.md.
 HEADING_CONCENTRATION_MIN = 0.5
 PEER_SIGMA_FLOOR = 0.12
 PEER_SPREAD_FLOOR = 0.1
@@ -183,7 +183,7 @@ COLD_SPREAD_AXIS = COLD_SPREAD / math.sqrt(2.0)
 # physical motion into different positions and inflates position uncertainty
 # for a reason unrelated to position noise. The cost of zero noise is that an
 # unmodelled dtheta error produces a confidently wrong belief with no spread to
-# signal it -- an accepted trade-off. See docs/code-history.md.
+# signal it -- an accepted trade-off. See docs/research/code-history.md.
 #
 # Only meaningful when a robot's true spawn heading is physically fixed to this
 # value, which is why it is gated behind oracle_known_start_heading rather than
@@ -737,7 +737,7 @@ class _Update:
         # every resample and dominates belief_predict's own noise by orders of
         # magnitude (0.15 rad per resample vs ~0.0003 rad per predict tick), so
         # leaving it unconditional would let every landmark correction destroy an
-        # exactly-tracked heading. See docs/code-history.md.
+        # exactly-tracked heading. See docs/research/code-history.md.
         heading_jitter_scale = self.heading_noise_scale if self.heading_noise_scale is not None else 0.15
         resampled = resampled + jitter * torch.cat([jxy, jxy, torch.full_like(jxy, heading_jitter_scale)], dim = 2)
         self.out = torch.where(do_resample.view(n, 1, 1), resampled, self.p)
@@ -818,7 +818,7 @@ class _Update:
         cause harm. Kept as a hard floor rather than proportional scaling of the
         injected fraction, which still let harm through at low confidence.
 
-        See docs/code-history.md, and config.py's oracle_arrived_claim_injection
+        See docs/research/code-history.md, and config.py's oracle_arrived_claim_injection
         for why the feature is off by default.
         """
         if pos is None:
@@ -979,7 +979,7 @@ class _Update:
         # only a fraction of particles, so either alternative splits the
         # population into two heading groups and a later resample can land on
         # either one -- which is where the large oscillating heading jumps came
-        # from. See docs/code-history.md.
+        # from. See docs/research/code-history.md.
         fresh = belief_init(n, self.generator, particles = k, device = self.p.device)
         if self.heading_noise_scale is not None:
             fresh = fresh.clone()
@@ -987,6 +987,239 @@ class _Update:
         draw = torch.rand(n, k, device = self.p.device, generator = self.generator)
         replace = inject.view(n, 1) & (draw < p_random.view(n, 1))
         self.out = torch.where(replace.unsqueeze(2), fresh, self.out)
+
+
+# The shared peer-fusion rule (phase 176, owner sign-off 2026-10-21: one rule
+# across the actor's filter and every oracle). PEER_RING_FLOOR is the range
+# floor added to the sender's own sigma; PEER_RING_GATE the innovation gate
+# (fraction of the receiver's particles already within 2 sigma of the ring);
+# PEER_RING_JITTER the post-resample spread. The values are the renewal
+# oracle's phase-175 peer protocol, the rule the phase-176 communication
+# ceiling measured (renewal 0.40 -> 0.78 settled with true-position claims).
+PEER_RING_FLOOR = 0.01
+PEER_RING_GATE = 0.1
+PEER_RING_JITTER = 0.003
+
+
+# The phase-176 information credit's scoring rule (owner chose it 2026-10-22
+# over the mean-error difference, which pays for overconfidence): the change
+# in log p(true position | the receiver's cloud), a Gaussian KDE over the
+# particles with bandwidth LL_BW_U raw units. Training/diagnostic only --
+# it reads the true position.
+LL_BW_U = 2.0
+
+
+def cloud_loglik(cloud, tp):
+    """log p(true position | particle cloud [k, >=2], normalized), raw-unit tp."""
+    import numpy as np
+    xy = cloud[:, :2].detach().cpu().double().numpy() * ARENA_HALF
+    d2 = ((xy - np.asarray(tp, dtype = float)[None, :2]) ** 2).sum(axis = 1)
+    z = -0.5 * d2 / (LL_BW_U ** 2)
+    m = z.max()
+    return float(m + np.log(np.exp(z - m).mean()) - np.log(2 * np.pi * LL_BW_U ** 2))
+
+
+# Displacement heading fix (phase 176, owner-approved 2026-10-22): the shared
+# filter's only heading measurement. State per robot, raw arena units:
+# [valid, p0_x, p0_y, dr_x, dr_y] -- the filter mean at the last confident fix
+# and the dead-reckoned position since then, integrated with the filter's own
+# heading. Reads nothing the actor does not have (its filter, its commands).
+HEADING_FIX_STATE_SIZE = 5
+
+
+def heading_fix_advance(state, heading, x_local, y_local):
+    """Integrate this tick's local-frame motion (x_local, y_local, raw units)
+    into the dead-reckoned position, at the heading the motion started from."""
+    out = state.clone()
+    c, s = torch.cos(heading), torch.sin(heading)
+    out[:, 3] = state[:, 3] + x_local * c - y_local * s
+    out[:, 4] = state[:, 4] + x_local * s + y_local * c
+    return out
+
+
+def heading_fix_apply(state, mean_xy, conf, conf_min, min_leg, max_rad, ratio_tol, gain = 1.0):
+    """The heading correction at this tick and the new state.
+
+    A confident tick (conf >= conf_min) closes a leg begun at the previous
+    confident fix: the angle between the filter's displacement p_now - p0 and
+    the dead-reckoned one dr - p0 is the heading error (landmark_heading_fix's
+    geometry). Applied only when both legs are >= min_leg, their length ratio
+    is within 1 +- ratio_tol (a robot pushing a wall or a peer dead-reckons
+    motion that did not happen) and the angle is <= max_rad. A confident tick
+    that closes no leg starts one when none is open, or restarts it after a
+    rejected leg; a leg still shorter than min_leg stays open.
+    Returns (correction radians [n], applied [n] bool, new state)."""
+    out = state.clone()
+    n = state.shape[0]
+    corr = torch.zeros(n, device = state.device, dtype = state.dtype)
+    ok = conf >= conf_min
+    valid = state[:, 0] > 0.5
+    v_t = mean_xy - state[:, 1:3]
+    v_d = state[:, 3:5] - state[:, 1:3]
+    l_t, l_d = v_t.norm(dim = 1), v_d.norm(dim = 1)
+    long_leg = (l_t >= min_leg) & (l_d >= min_leg)
+    ratio = l_t / l_d.clamp(min = 1e-9)
+    phi = torch.atan2(v_t[:, 1], v_t[:, 0]) - torch.atan2(v_d[:, 1], v_d[:, 0])
+    phi = torch.atan2(torch.sin(phi), torch.cos(phi))
+    closes = ok & valid & long_leg
+    applied = closes & ((ratio - 1.0).abs() <= ratio_tol) & (phi.abs() <= max_rad)
+    corr = torch.where(applied, gain * phi, corr)
+    restart = ok & (~valid | closes)
+    out[:, 0] = torch.where(restart, torch.ones_like(state[:, 0]), state[:, 0])
+    for k in (1, 3):
+        out[:, k:k + 2] = torch.where(restart.unsqueeze(1), mean_xy, state[:, k:k + 2])
+    return corr, applied, out
+
+
+def peer_ring_fuse(p, peer_xy, peer_conf, d_meas, use, generator, gate_frac = PEER_RING_GATE,
+                   jitter = PEER_RING_JITTER, safety = None):
+    """Fuse ONE heard peer claim per robot as a range ring (the shared rule).
+
+    A claim is a point (the sender's stated position) at range d_meas = 1/s - 1
+    (the reception's own strength). The ring's width is the sender's stated
+    confidence decoded as a positional sigma (belief_conf = exp(-var/0.02) ->
+    sigma = sqrt(-0.02 ln conf)) plus PEER_RING_FLOOR -- no 12u floor
+    (PEER_SIGMA_FLOOR, the legacy path), which made any claim useless for a 5u
+    target. Innovation gate: fuse only when at least gate_frac of the
+    receiver's own particles already lie within 2 sigma of the ring -- a
+    claim the cloud disagrees with is ignored, not averaged in. Resamples on
+    the ring weights; returns the new cloud. One claim per tick by
+    construction: the caller passes the tick's single drawn reception.
+    p: (n, k, 3) normalized; peer_xy: (n, 2) normalized; peer_conf, d_meas:
+    (n,) (d_meas normalized); use: (n,) bool.
+    safety: None (the phase-176 rule) or peer_safety_args()'s dict -- a
+    receiver-safety variant (phase 178 V3, config.peer_safety); see there.
+    """
+    if not bool(use.any()):
+        return p
+    gen = generator if (generator is not None and generator.device == p.device) else None
+    sig = torch.sqrt(-0.02 * torch.log(peer_conf.clamp(min = 1e-3, max = 0.999))) + PEER_RING_FLOOR
+    if safety is not None and safety["mode"] == "bias_floor":
+        # PAPER P4: the ring's sigma gets a floor for the sender's unobservable bias, sqrt(sig^2 + sig_b^2)
+        sig = torch.sqrt(sig * sig + safety["bias_floor"] ** 2)
+    d_pred = torch.sqrt((p[:, :, 0] - peer_xy[:, 0:1]) ** 2 + (p[:, :, 1] - peer_xy[:, 1:2]) ** 2)
+    err = (d_pred - d_meas.view(-1, 1)) / sig.view(-1, 1)
+    agree = (err.abs() < 2.0).float().mean(dim = 1)
+    use = use & (agree >= gate_frac)
+    mode = None if safety is None else safety["mode"]
+    lw_extra = None
+    if mode == "skip_confident":
+        use = use & (belief_conf(p) < safety["conf_max"])
+    elif mode == "two_agree":
+        use, lw_extra = _peer_two_agree(p, peer_xy, d_meas, sig, err, use, gate_frac, safety)
+    if not bool(use.any()):
+        return p
+    if mode == "ci":
+        # PAPER P4: covariance-intersection-style fusion (Julier & Uhlmann). Prior^omega * ring^(1-omega), omega minimising
+        # the determinant of the Gaussian-approximated posterior: with an isotropic cloud (per-axis variance s2) and a
+        # rank-1 ring of sigma, omega* = s2 / (2 (s2 - sig^2)) when s2 > 2 sig^2, else 1 (= no fusion).
+        mx = p[:, :, :2].mean(dim = 1, keepdim = True)
+        s2 = ((p[:, :, :2] - mx) ** 2).sum(dim = 2).mean(dim = 1) / 2.0
+        om = torch.where(s2 > 2.0 * sig * sig, s2 / (2.0 * (s2 - sig * sig)).clamp(min = 1e-12), torch.ones_like(s2))
+        om = om.clamp(min = 1e-3, max = 1.0)
+        use = use & (om < 1.0)
+        if not bool(use.any()):
+            return p
+        # prior^omega: inflate the cloud about its mean by 1/sqrt(omega); then ring^(1-omega) weights on the inflated cloud
+        p = p.clone()
+        infl = (1.0 / torch.sqrt(om)).view(-1, 1, 1)
+        p_in = p.clone()
+        p_in[:, :, :2] = mx + (p[:, :, :2] - mx) * infl
+        d_in = torch.sqrt((p_in[:, :, 0] - peer_xy[:, 0:1]) ** 2 + (p_in[:, :, 1] - peer_xy[:, 1:2]) ** 2)
+        err = (d_in - d_meas.view(-1, 1)) / sig.view(-1, 1)
+        lw = -0.5 * err * err * (1.0 - om).view(-1, 1)
+        w = torch.exp(lw - lw.max(dim = 1, keepdim = True).values)
+        w = w / w.sum(dim = 1, keepdim = True).clamp(min = 1e-12)
+        n, k, _ = p.shape
+        idx = torch.multinomial(w.clamp(min = 1e-12), k, replacement = True, generator = gen)
+        res = torch.gather(p_in, 1, idx.unsqueeze(2).expand(n, k, 3)).clone()
+        res[:, :, :2] = res[:, :, :2] + torch.randn(n, k, 2, device = p.device, generator = gen) * jitter
+        return torch.where(use.view(-1, 1, 1), res, p)
+    lw = -0.5 * err * err
+    if lw_extra is not None:
+        lw = lw + lw_extra
+    w = torch.exp(lw - lw.max(dim = 1, keepdim = True).values)
+    w = w / w.sum(dim = 1, keepdim = True).clamp(min = 1e-12)
+    n, k, _ = p.shape
+    idx = torch.multinomial(w.clamp(min = 1e-12), k, replacement = True, generator = gen)
+    res = torch.gather(p, 1, idx.unsqueeze(2).expand(n, k, 3)).clone()
+    res[:, :, :2] = res[:, :, :2] + torch.randn(n, k, 2, device = p.device, generator = gen) * jitter
+    if mode == "cap_shift":
+        # translate the fused cloud back so its mean moved at most shift_max
+        dv = res[:, :, :2].mean(dim = 1) - p[:, :, :2].mean(dim = 1)
+        nrm = dv.norm(dim = 1, keepdim = True)
+        keep = (safety["shift_max"] / nrm.clamp(min = 1e-12)).clamp(max = 1.0)
+        res[:, :, :2] = res[:, :, :2] - (dv * (1.0 - keep)).unsqueeze(1)
+    return torch.where(use.view(-1, 1, 1), res, p)
+
+
+# Receiver-safety variants (phase 178 V3; config.peer_safety). Each attacks
+# the same failure (docs/research/tuning.md phase 178) -- a confident-but-wrong claim pulling
+# a receiver's cloud onto a wrong point it then stops at:
+#   skip_confident  a receiver that is already localized (conf >= conf_max)
+#                   never fuses;
+#   cap_shift       one reception moves the cloud mean at most shift_max;
+#   two_agree       a usable claim is HELD (per receiver, by the caller's
+#                   store) and fused only together with a second one from a
+#                   different sender within agree_ticks, as a joint two-ring
+#                   fix, when enough of the cloud agrees with BOTH rings. The
+#                   held ring's centre moves with the receiver's cloud mean
+#                   (odometry since it was heard).
+# PEER_HOLD_SIZE columns: valid, x, y, d, sigma, sender, tick, mean_x, mean_y.
+PEER_HOLD_SIZE = 9
+
+
+def peer_safety_args(cfg, hold = None, now = None, sender = None):
+    """peer_ring_fuse's safety dict from cfg, or None when peer_safety is off.
+    two_agree also needs this call's hold (n, PEER_HOLD_SIZE) tensor (updated
+    in place), tick (n,) and sender id (n,) -- see peer_hold_gather."""
+    mode = str(getattr(cfg, "peer_safety", "off") or "off")
+    if mode == "off":
+        return None
+    if mode not in ("skip_confident", "cap_shift", "two_agree", "bias_floor", "ci"):
+        raise ValueError("peer_safety %r: expected off, skip_confident, cap_shift, two_agree, bias_floor or ci" % mode)
+    return {"mode": mode,
+            "bias_floor": float(getattr(cfg, "peer_safety_bias_floor_u", 4.5)) / ARENA_HALF,
+            "conf_max": float(getattr(cfg, "peer_safety_conf_max", 0.4)),
+            "shift_max": float(getattr(cfg, "peer_safety_shift_max_u", 2.0)) / ARENA_HALF,
+            "agree_ticks": int(getattr(cfg, "peer_safety_agree_ticks", 60)),
+            "hold": hold, "now": now, "sender": sender}
+
+
+def peer_hold_gather(store, keys, device):
+    """(n, PEER_HOLD_SIZE) hold rows for keys from a dict store (zeros = none)."""
+    out = torch.zeros(len(keys), PEER_HOLD_SIZE, device = device)
+    for i, key in enumerate(keys):
+        row = store.get(key)
+        if row is not None:
+            out[i] = row
+    return out
+
+
+def peer_hold_scatter(store, keys, hold):
+    for i, key in enumerate(keys):
+        store[key] = hold[i].detach().clone()
+
+
+def _peer_two_agree(p, peer_xy, d_meas, sig, err, use, gate_frac, safety):
+    hold, now, snd = safety["hold"], safety["now"], safety["sender"]
+    if hold is None or now is None or snd is None:
+        raise ValueError("peer_safety two_agree needs hold, now and sender")
+    now = now.to(p.dtype)
+    snd = snd.to(p.dtype)
+    mean = p[:, :, :2].mean(dim = 1)
+    fresh = (hold[:, 0] > 0.5) & ((now - hold[:, 6]) <= safety["agree_ticks"]) & (hold[:, 5] != snd)
+    cx = hold[:, 1:3] + (mean - hold[:, 7:9])
+    d2 = torch.sqrt((p[:, :, 0] - cx[:, 0:1]) ** 2 + (p[:, :, 1] - cx[:, 1:2]) ** 2)
+    err2 = (d2 - hold[:, 3:4]) / hold[:, 4:5].clamp(min = 1e-6)
+    both = ((err.abs() < 2.0) & (err2.abs() < 2.0)).float().mean(dim = 1)
+    pair = use & fresh & (both >= gate_frac)
+    store = use & ~pair
+    new_row = torch.cat([torch.ones_like(now).view(-1, 1), peer_xy[:, 0:2], d_meas.view(-1, 1),
+                         sig.view(-1, 1), snd.view(-1, 1), now.view(-1, 1), mean], dim = 1)
+    hold[:] = torch.where(store.view(-1, 1), new_row, hold)
+    hold[:, 0] = torch.where(pair, torch.zeros_like(hold[:, 0]), hold[:, 0])
+    return pair, torch.where(pair.view(-1, 1), -0.5 * err2 * err2, torch.zeros_like(err2))
 
 
 def belief_update(p, seed_obs, generator, peer_pos = None, peer_conf = None, peer_strength = None,
@@ -1084,7 +1317,7 @@ TRIANGULATE_N_PROBE = 72   # 5-degree spacing
 # well-posed case for full 2D pose recovery from range-only data; 2 constraints
 # generically leave a two-way mirror ambiguity. Set to 5 rather than that
 # minimum because a short realistic 3-reading baseline can leave the true
-# candidate and a spurious one nearly tied. See docs/code-history.md.
+# candidate and a spurious one nearly tied. See docs/research/code-history.md.
 TRIANGULATE_MIN_READINGS = 5
 # a redundant reading (same source, little new displacement) is not a
 # genuinely new constraint, matching the "sufficient noncollinear anchors"
@@ -1124,7 +1357,7 @@ def belief_triangulate(p, anchor, best_seed, best_strength, best_dir_strength, b
     # Hence the accumulation of log-likelihood evidence across
     # TRIANGULATE_MIN_READINGS qualifying readings before injecting anything,
     # gridded over theta_anchor -- the heading AT the anchor, the one fixed
-    # unknown shared by every reading since. See docs/code-history.md.
+    # unknown shared by every reading since. See docs/research/code-history.md.
     n, k, _ = p.shape
     device = p.device
     has_anchor = anchor[:, 0] > 0.5

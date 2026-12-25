@@ -34,7 +34,7 @@ justification this project's own oracle_known_start_heading flag already
 rests on -- NOT a live read of Unity's ground truth) and updated every tick
 purely from the robot's own commanded motor values via split_tick_motion,
 the same kinematic formula this project has independently, repeatedly
-verified against real Unity data (docs/tuning.md phases 81-86). This is
+verified against real Unity data (docs/research/tuning.md phases 81-86). This is
 deliberate: the particle filter's own internal heading has been the
 specific, repeated source of the injection-site bugs phases 77-89 spent
 this whole project chasing down one at a time. This oracle's own steering
@@ -89,7 +89,7 @@ TURN_TARGET_RAD = math.pi / 2.0
 # converge past it, so a robot at full speed drives measurably past the corner
 # seed before the state exits. Slowing begins at half the threshold, leaving
 # room to shed speed, and floors at 0.15x rather than stopping, so a robot whose
-# conf hovers just under keeps making progress. See docs/code-history.md.
+# conf hovers just under keeps making progress. See docs/research/code-history.md.
 APPROACH_SLOWDOWN_CONF = 0.5 * LOCALIZED_CONF_THRESHOLD
 APPROACH_SLOWDOWN_MIN_SCALE = 0.15
 
@@ -156,7 +156,7 @@ def simple_oracle_motors(worker, arena_ids, locals_, walls, wall_seed_xy, cfg, r
     # actor pipeline (seed_obs (n, SEED_SIZE), wall_obs (n, WALL_SIZE) one-winner,
     # wall_seed_xy (n, 2) or None). A Kilobot has one IR receiver, so the tick
     # has one ground-truth event; when the caller has already drawn it, this
-    # oracle consumes it and does NOT draw again (docs/tuning.md phase 162: the
+    # oracle consumes it and does NOT draw again (docs/research/tuning.md phase 162: the
     # historical second draw made ~5% of BC labels inconsistent with their
     # inputs). When None, this call owns the reception and draws once itself:
     # under cfg.oracle_shared_event from the full physical pool (seeds + walls +
@@ -345,7 +345,7 @@ def simple_oracle_motors(worker, arena_ids, locals_, walls, wall_seed_xy, cfg, r
     # ticks -- more reception than the one-receiver model allows. Under the
     # one-event regime that crutch is gone, and seed fusion -- the same ranging
     # fusion against known-position beacons the actor's own filter performs --
-    # is what keeps localization strong (docs/tuning.md phase 162).
+    # is what keeps localization strong (docs/research/tuning.md phase 162).
     if getattr(cfg, "oracle_fuse_seeds", False):
         seed_obs = event_seed_obs
     else:

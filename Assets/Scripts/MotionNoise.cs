@@ -5,7 +5,7 @@ using UnityEngine;
 // sign-off 2026-10-20). Real kilobots do not dead-reckon exactly; the sim's
 // exactness was the unphysical part, and it is what made information
 // non-perishable (anchor once, accurate forever), which in turn is a large
-// part of why communication had no measurable value (docs/tuning.md phase
+// part of why communication had no measurable value (docs/research/tuning.md phase
 // 174: the channel's value ~= the noise band). Under slip, a robot's
 // believed position diverges as it drives, so fresh measurements become a
 // standing need rather than a one-time convenience.

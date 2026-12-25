@@ -6,34 +6,80 @@ variance, motor saturation). Advantage estimation is gae.py; the loop that
 calls this is trainer.py.
 """
 
+import json
+import os
+import numpy as np
 import torch
 import torch.nn as nn
 from kilobot_gnn import MESSAGE_SIZE, DB_ROW_SIZE, DB_CAPACITY
+from buffer import DecisionRow
+
+
+_COLUMN_KEYS = (("z", "z"), ("seed", "seed"), ("tx", "transmission"), ("action", "action"),
+                ("old_lp", "old_log_prob"), ("prev_hidden", "prev_hidden"), ("prop", "prop"), ("stop", "stop"),
+                ("teacher_motor", "teacher_motor"), ("teacher_stop", "teacher_stop"),
+                ("teacher_driven", "teacher_driven"))
+
+
+def _stack_columns(decisions):
+    # buffer.DecisionRow decisions (the parallel trainer's unpacked ones):
+    # gather each worker's run of rows straight out of its packed columns.
+    # Indexing copies exactly the values torch.stack of the per-row views
+    # would, in the same order, so the batch is bit-identical (pp_02).
+    runs = []
+    for d in decisions:
+        if runs and runs[-1][0] is d.cols:
+            runs[-1][1].append(d.row)
+        else:
+            runs.append((d.cols, [d.row]))
+    data = {}
+    for key, col in _COLUMN_KEYS:
+        if col not in runs[0][0]:
+            continue
+        parts = [cols[col][torch.tensor(rows)] for cols, rows in runs]
+        data[key] = torch.cat(parts).reshape(len(decisions), *parts[0].shape[1:])
+    data["old_lp"] = data["old_lp"].reshape(len(decisions))
+    return data
 
 
 def _stack_decisions(decisions):
     n = len(decisions)
-    db_rows = torch.zeros(n, DB_CAPACITY, DB_ROW_SIZE)
-    db_valid = torch.zeros(n, DB_CAPACITY, dtype=torch.bool)
-    for i, d in enumerate(decisions):
-        prev = d["prev_db"]
-        if prev is not None:
-            m = prev.shape[0]
-            if m > 0:
-                db_rows[i, :m] = prev
-                db_valid[i, :m] = True
+    if all(isinstance(d, DecisionRow) for d in decisions):
+        return _stack_columns(decisions)
     data = {
         "z": torch.stack([d["z"] for d in decisions]),
         "seed": torch.stack([d["seed"] for d in decisions]),
         "tx": torch.stack([d["transmission"] for d in decisions]),
         "action": torch.stack([d["action"] for d in decisions]),
         "old_lp": torch.stack([d["old_log_prob"].view(()) for d in decisions]),
-        "db_rows": db_rows,
-        "db_valid": db_valid
     }
+    # db_rows/db_valid feed only the DB actor's evaluate_batch (and bc.py's DB
+    # branch). The GRU actors record prev_db = None, so for them this was an
+    # n x 64 x 11 block of zeros -- 2.9 KB per decision, ~3/4 of the stacked
+    # split-actor batch, copied to the GPU and never read. Built only when a
+    # decision actually carries a database (pp_02, bit-identical update).
+    if any(d["prev_db"] is not None for d in decisions):
+        db_rows = torch.zeros(n, DB_CAPACITY, DB_ROW_SIZE)
+        db_valid = torch.zeros(n, DB_CAPACITY, dtype=torch.bool)
+        for i, d in enumerate(decisions):
+            prev = d["prev_db"]
+            if prev is not None:
+                m = prev.shape[0]
+                if m > 0:
+                    db_rows[i, :m] = prev
+                    db_valid[i, :m] = True
+        data["db_rows"] = db_rows
+        data["db_valid"] = db_valid
     if decisions[0].get("prev_hidden") is not None:
         data["prev_hidden"] = torch.stack([d["prev_hidden"] for d in decisions])
         data["prop"] = torch.stack([d["prop"] for d in decisions])
+    if decisions[0].get("stop") is not None:
+        data["stop"] = torch.stack([d["stop"] for d in decisions])
+    if decisions[0].get("teacher_motor") is not None:
+        data["teacher_motor"] = torch.stack([d["teacher_motor"] for d in decisions])
+        data["teacher_stop"] = torch.stack([d["teacher_stop"] for d in decisions])
+    if decisions[0].get("teacher_driven") is not None:
+        data["teacher_driven"] = torch.stack([d["teacher_driven"] for d in decisions])
     return data
 
 
@@ -92,7 +138,7 @@ def _motor_param_vec(policy):
     return motor.detach().clone(), msg.detach().clone()
 
 
-def ppo_update(policy, critic, actor_opt, critic_opt, buffer, cfg):
+def ppo_update(policy, critic, actor_opt, critic_opt, buffer, cfg, teacher_beta = 0.0, ppo_actor = True):
     buffer.compute_returns(critic)
     device = next(policy.parameters()).device
 
@@ -121,22 +167,88 @@ def ppo_update(policy, critic, actor_opt, critic_opt, buffer, cfg):
     if data is not None:
         data = {k: v.to(device) for k, v in data.items()}
 
+    if data is not None and getattr(cfg, "split_advantage", False):
+        if getattr(cfg, "actor_type", None) != "gru_split_observation":
+            raise ValueError("split_advantage is wired for actor_type='gru_split_observation' only")
+        # The message advantage: each decision's own information credit
+        # (buffer.decision_message_returns), normalized over the batch -- the
+        # batch mean is its baseline. Old per-head log-probs are recomputed
+        # from the pre-update policy (identical weights to collection time).
+        m_ret = buffer.decision_message_returns()
+        logs["msg_return_mean"] = float(m_ret.mean()) if m_ret.numel() > 0 else 0.0
+        logs["msg_return_nonzero"] = float((m_ret != 0).float().mean()) if m_ret.numel() > 0 else 0.0
+        if getattr(cfg, "msg_baseline", "batch") == "xfit" and len(np.unique(_decision_clusters(buffer))) > 1:
+            b_msg = _msg_baseline_xfit(data, m_ret, buffer, cfg)
+            logs["msg_baseline_r2"] = float(1.0 - ((m_ret - b_msg).var() / m_ret.var().clamp_min(1e-12)))
+            a_msg = m_ret - b_msg
+        else:
+            a_msg = m_ret - m_ret.mean()
+        sd = float(a_msg.std()) if a_msg.numel() > 1 else 0.0
+        data["adv_msg"] = (a_msg / (sd + 1e-8) if sd > 0 else a_msg).to(device)
+        olm, olo = [], []
+        with torch.no_grad():
+            for start in range(0, n_dec, cfg.minibatch):
+                sl = slice(start, start + cfg.minibatch)
+                a_, b_, _e, _m = policy.evaluate_batch_split_heads(data["tx"][sl], data["prop"][sl],
+                                                                   data["prev_hidden"][sl], data["action"][sl])
+                olm.append(a_)
+                olo.append(b_)
+        data["old_lp_msg"] = torch.cat(olm)
+        data["old_lp_motor"] = torch.cat(olo)
+        # Validation gate 3 (docs/research/credit_assignment_design.md 4): the
+        # full-batch gradient of the message surrogate at unit ratio,
+        # -mean(A_msg * log pi(msg)), w.r.t. the message head's bias -- taken
+        # before any step, so it is the signal, not Adam's path through it.
+        bias = getattr(policy.actor, "head_msg", None)
+        if bias is not None and n_dec > 0:
+            bias = bias.bias
+            g = torch.zeros_like(bias)
+            mus = []
+            for start in range(0, n_dec, cfg.minibatch):
+                sl = slice(start, start + cfg.minibatch)
+                lpm, _b, _e, mu = policy.evaluate_batch_split_heads(data["tx"][sl], data["prop"][sl],
+                                                                    data["prev_hidden"][sl], data["action"][sl])
+                gi, = torch.autograd.grad(-(lpm * data["adv_msg"][sl]).sum() / n_dec, bias,
+                                          allow_unused=True)
+                if gi is not None:
+                    g = g + gi.detach()
+                mus.append(mu[:, :MESSAGE_SIZE].detach())
+            logs["msg_bias_grad"] = [float(x) for x in g]
+            print("MSG_BIAS_GRAD " + " ".join(f"{float(x):+.4e}" for x in g), flush=True)
+            mu_msg = torch.cat(mus)
+            if int(getattr(cfg, "msg_grad_shards", 0)) > 1 and len(np.unique(_decision_clusters(buffer))) > 1:
+                snr = _msg_grad_snr(policy, data, mu_msg, buffer, int(cfg.msg_grad_shards))
+                logs["msg_grad_snr"] = snr
+                print("MSG_GRAD_SNR " + json.dumps(snr), flush=True)
+            if getattr(cfg, "msg_dump_dir", ""):
+                _dump_msg_decisions(cfg.msg_dump_dir, policy, data, mu_msg, m_ret, buffer)
+
     kl_sum = 0.0
     clip_sum = 0.0
     item_count = 0
+    # config.teacher_ckpt: the labels ride in the batch whenever a teacher ran;
+    # the loss term only when teacher_beta > 0 (teacher.py). tlog sums the
+    # per-minibatch teacher diagnostics, read whatever beta is.
+    tlog = {} if data is not None and "teacher_motor" in data else None
 
     for _ in range(cfg.ppo_epochs):
         perm = indices[torch.randperm(n_dec, device=device)] if n_dec > 0 else indices
         for start in range(0, n_dec, cfg.minibatch):
             chunk = perm[start:start + cfg.minibatch]
-            actor_loss, entropy, kl, clipped = _actor_loss(policy, data, advantages, chunk, cfg)
+            actor_loss, entropy, kl, clipped = _actor_loss(policy, data, advantages, chunk, cfg,
+                                                           teacher_beta = teacher_beta, tlog = tlog)
 
             actor_opt.zero_grad()
-            actor_loss.backward()
+            if ppo_actor:
+                actor_loss.backward()
+            # config.teacher_ppo_from: before that iteration the actor takes no
+            # PPO step (a DAgger phase: the teacher loss alone moves it); the
+            # forward above still feeds the logs and the teacher diagnostics
             mgn, sgn, sat, pam = _motor_diagnostics(policy)
             grad_norm = nn.utils.clip_grad_norm_(policy.parameters(), cfg.max_grad_norm)
-            actor_opt.step()
-            policy.clamp_log_std()
+            if ppo_actor:
+                actor_opt.step()
+                policy.clamp_log_std()
 
             logs["actor_loss"] = float(actor_loss.detach())
             logs["entropy"] = float(entropy.detach())
@@ -157,6 +269,16 @@ def ppo_update(policy, critic, actor_opt, critic_opt, buffer, cfg):
         logs["approx_kl"] = kl_sum / item_count
         logs["clip_fraction"] = clip_sum / item_count
 
+    if tlog is not None and teacher_beta > 0.0 and getattr(cfg, "teacher_seq", False):
+        # config.teacher_seq: the teacher loss as its own pass, through time
+        # over each robot's decision sequence (teacher.seq_imitation)
+        import teacher
+        logs.update(teacher.seq_imitation(policy, actor_opt, buffer, data, cfg, teacher_beta))
+    if tlog is not None:
+        k = max(1, tlog.pop("count"))
+        logs["teacher_beta"] = float(teacher_beta)
+        for key, v in tlog.items():
+            logs[key] = v / k
     logs["explained_variance"] = _explained_variance(critic, buffer)
     logs["log_std_mean"] = float(policy.log_std.detach().mean())
     logs["std_mean"] = float(policy.log_std.detach().exp().mean())
@@ -185,7 +307,138 @@ def ppo_update(policy, critic, actor_opt, critic_opt, buffer, cfg):
     return logs
 
 
-def _actor_loss(policy, data, advantages, chunk, cfg):
+def _decision_clusters(buffer):
+    # One cluster per (worker, arena): the robots of one arena share an
+    # environment, so their message credits are correlated and an honest
+    # standard error treats the arena, not the decision, as the sample.
+    keys = []
+    for d in buffer.decisions:
+        st = buffer.steps[d["step_index"]]
+        keys.append(int(st.get("worker", 0)) * 1000 + int(st["arena_id"]))
+    return np.asarray(keys)
+
+
+def _msg_baseline_xfit(data, m_ret, buffer, cfg):
+    """The per-state message baseline b_msg(o) of docs/research/credit_assignment_design.md
+    3b: a small MLP regressing each decision's information credit on what the
+    robot knew when it chose the message -- its Tc, prop and GRU state, never
+    the message sampled. Cross-fitted over arena clusters: the clusters are
+    dealt into cfg.msg_baseline_folds folds and each fold is predicted by a
+    fit on the others, so no baseline value has seen its own decision's
+    exploration noise (or anything that noise caused inside its arena), which
+    keeps A_msg = r_info - b_msg(o) unbiased. Refit from scratch every update."""
+    device = data["tx"].device
+    feats = torch.cat([data["tx"], data["prop"], data["prev_hidden"]], dim = 1).float()
+    mu, sd = feats.mean(0, keepdim = True), feats.std(0, keepdim = True).clamp_min(1e-6)
+    feats = (feats - mu) / sd
+    y = m_ret.to(device).float()
+    clusters = _decision_clusters(buffer)
+    uniq = np.unique(clusters)
+    k = max(2, min(int(getattr(cfg, "msg_baseline_folds", 4)), len(uniq)))
+    fold_of = {c: i % k for i, c in enumerate(uniq)}
+    fold = torch.as_tensor(np.asarray([fold_of[c] for c in clusters]), device = device)
+    out = torch.zeros_like(y)
+    for f in range(k):
+        gen = torch.Generator(device = "cpu").manual_seed(f)
+        tr, te = (fold != f).nonzero().view(-1), (fold == f).nonzero().view(-1)
+        y_mu, y_sd = float(y[tr].mean()), float(y[tr].std().clamp_min(1e-8))
+        yn = (y - y_mu) / y_sd
+        with torch.random.fork_rng(devices = []):     # deterministic init, caller's RNG untouched
+            torch.manual_seed(f)
+            net = nn.Sequential(nn.Linear(feats.shape[1], 64), nn.ELU(), nn.Linear(64, 64), nn.ELU(),
+                                nn.Linear(64, 1)).to(device)
+        opt = torch.optim.Adam(net.parameters(), lr = 1e-3, weight_decay = 1e-4)
+        for _ in range(int(getattr(cfg, "msg_baseline_steps", 400))):
+            idx = tr[torch.randint(len(tr), (min(2048, len(tr)),), generator = gen).to(device)]
+            loss = ((net(feats[idx]).squeeze(-1) - yn[idx]) ** 2).mean()
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+        with torch.no_grad():
+            out[te] = net(feats[te]).squeeze(-1) * y_sd + y_mu
+    return out.cpu()
+
+
+def _msg_grad_snr(policy, data, mu_msg, buffer, k):
+    """Signal-to-noise of the message-head bias gradient (gate 3).
+
+    The bias gradient of -mean(A_msg * log pi(msg)) is, per decision i,
+    x_i = -A_i (u_i - mu_i) / sigma^2 (the squash correction does not depend
+    on the mean), and MSG_BIAS_GRAD is mean_i x_i. The arena clusters are
+    dealt round-robin into k disjoint shards; each shard's mean of x is an
+    independent estimate of the gradient, so mean +- std/sqrt(k) over shards
+    is its standard error. Also reported: the cluster-robust SE over every
+    arena and the naive iid SE, and the number of decisions per update each
+    slot needs for |t| >= 2 if the SE shrinks as 1/sqrt(n)."""
+    sig2 = (policy._std()[:MESSAGE_SIZE].detach() ** 2)
+    u = data["action"][:, :MESSAGE_SIZE]
+    x = (-(data["adv_msg"].view(-1, 1)) * (u - mu_msg) / sig2).double().cpu().numpy()
+    n = x.shape[0]
+    clusters = _decision_clusters(buffer)
+    uniq = np.unique(clusters)
+    shard_of = {c: i % k for i, c in enumerate(uniq)}
+    shard = np.asarray([shard_of[c] for c in clusters])
+    mean = x.mean(axis = 0)
+    shard_means = np.stack([x[shard == j].mean(axis = 0) for j in range(k) if (shard == j).any()])
+    kk = shard_means.shape[0]
+    se_shard = shard_means.std(axis = 0, ddof = 1) / np.sqrt(kk)
+    # cluster-robust: the sum over clusters of (sum_i in c (x_i - mean))^2 / n^2
+    resid = x - mean
+    csum = np.stack([resid[clusters == c].sum(axis = 0) for c in uniq])
+    se_cluster = np.sqrt((csum ** 2).sum(axis = 0)) / n
+    se_iid = x.std(axis = 0, ddof = 1) / np.sqrt(n)
+    t = mean / np.maximum(se_shard, 1e-30)
+    need = n * (2.0 / np.maximum(np.abs(t), 1e-12)) ** 2
+    r = lambda a: [float(f"{v:.5g}") for v in a]
+    return {"n": int(n), "clusters": int(len(uniq)), "k": int(kk), "mean": r(mean),
+            "se_shard": r(se_shard), "se_cluster": r(se_cluster), "se_iid": r(se_iid),
+            "t_shard": r(t), "t_cluster": r(mean / np.maximum(se_cluster, 1e-30)),
+            "n_for_t2": r(need)}
+
+
+def _dump_msg_decisions(out_dir, policy, data, mu_msg, m_ret, buffer):
+    # Per-iteration record of every decision's message sample and credit, for
+    # offline baseline / signal analysis (tools: data/experiments READMEs).
+    os.makedirs(out_dir, exist_ok = True)
+    it = len([f for f in os.listdir(out_dir) if f.startswith("msg_it")])
+    node = torch.stack([buffer.steps[d["step_index"]]["node"][d["local"]] for d in buffer.decisions])
+    env_step = np.asarray([buffer.steps[d["step_index"]]["env_step"] for d in buffer.decisions])
+    traj = np.asarray([int(buffer.steps[d["step_index"]]["traj_id"][d["local"]]) for d in buffer.decisions])
+    _r, terms = buffer.decision_message_returns(return_terms = True)
+    term_len = np.asarray([len(t) for t in terms], np.int64)
+    term_val = np.asarray([v for t in terms for v in t], np.float32)
+    np.savez_compressed(os.path.join(out_dir, f"msg_it{it:03d}.npz"),
+                        m_ret = m_ret.numpy(), adv_msg = data["adv_msg"].cpu().numpy(),
+                        u = data["action"][:, :MESSAGE_SIZE].cpu().numpy(), mu = mu_msg.cpu().numpy(),
+                        sigma = policy._std()[:MESSAGE_SIZE].detach().cpu().numpy(),
+                        tc = data["tx"].cpu().numpy(), prop = data["prop"].cpu().numpy(),
+                        prev_hidden = data["prev_hidden"].cpu().numpy(),
+                        node = node.numpy(), env_step = env_step, traj = traj,
+                        cluster = _decision_clusters(buffer), term_len = term_len, term_val = term_val)
+
+
+def _split_surrogate(policy, data, advantages, chunk, cfg):
+    """The split-advantage surrogate (docs/research/credit_assignment_design.md 3b):
+    the message dims' ratio is scored by the message advantage (its own
+    immediate information credit), the motor dims' ratio by the GAE
+    advantage (which carries that credit too -- the hybrid). Two clipped
+    surrogates on disjoint dimensions of one factorized density."""
+    tx = data["tx"][chunk]
+    action = data["action"][chunk]
+    h_prev = data["prev_hidden"][chunk]
+    prop = data["prop"][chunk]
+    lp_msg, lp_motor, entropy, mean = policy.evaluate_batch_split_heads(tx, prop, h_prev, action)
+    r_msg = (lp_msg - data["old_lp_msg"][chunk]).exp()
+    r_mot = (lp_motor - data["old_lp_motor"][chunk]).exp()
+    a_msg = data["adv_msg"][chunk]
+    a_mot = advantages[chunk]
+    s_msg = torch.min(r_msg * a_msg, r_msg.clamp(1.0 - cfg.clip, 1.0 + cfg.clip) * a_msg)
+    s_mot = torch.min(r_mot * a_mot, r_mot.clamp(1.0 - cfg.clip, 1.0 + cfg.clip) * a_mot)
+    log_ratio = (lp_msg + lp_motor) - data["old_lp"][chunk]
+    return -(s_msg + s_mot).mean(), entropy, mean, log_ratio, h_prev
+
+
+def _actor_loss(policy, data, advantages, chunk, cfg, teacher_beta = 0.0, tlog = None):
     z = data["z"][chunk]
     seed = data["seed"][chunk]
     tx = data["tx"][chunk]
@@ -194,10 +447,20 @@ def _actor_loss(policy, data, advantages, chunk, cfg):
     adv = advantages[chunk]
 
     mean = None
-    if getattr(cfg, "actor_type", None) == "gru_split_observation":
+    split = "adv_msg" in data
+    if split:
+        surrogate, entropy, mean, log_ratio, h_prev = _split_surrogate(policy, data, advantages, chunk, cfg)
+        ratio = log_ratio.exp()
+    elif getattr(cfg, "actor_type", None) == "gru_split_observation":
         h_prev = data["prev_hidden"][chunk]
         prop = data["prop"][chunk]
         log_prob, entropy, mean = policy.evaluate_batch_split(tx, prop, h_prev, action)
+        if "stop" in data:
+            # config.stop_sampled: the hold sample's Bernoulli log-prob, from
+            # the arrived logit the forward above just set (with its graph).
+            logit = policy.actor._arrived_logit.squeeze(-1)
+            log_prob = log_prob + torch.where(data["stop"][chunk] > 0.5, nn.functional.logsigmoid(logit),
+                                              nn.functional.logsigmoid(-logit))
     elif "prev_hidden" in data:
         msg = tx[:, :MESSAGE_SIZE]
         h_prev = data["prev_hidden"][chunk]
@@ -209,13 +472,51 @@ def _actor_loss(policy, data, advantages, chunk, cfg):
         db_rows = data["db_rows"][chunk]
         db_valid = data["db_valid"][chunk]
         log_prob, entropy = policy.evaluate_batch(z, seed, msg, sender, db_rows, db_valid, action)
-    log_ratio = log_prob - old_lp
-    ratio = log_ratio.exp()
-    unclipped = ratio * adv
-    clipped = ratio.clamp(1.0 - cfg.clip, 1.0 + cfg.clip) * adv
+    if not split:
+        log_ratio = log_prob - old_lp
+        ratio = log_ratio.exp()
+        unclipped = ratio * adv
+        clipped = ratio.clamp(1.0 - cfg.clip, 1.0 + cfg.clip) * adv
+        if "teacher_driven" in data:
+            # config.teacher_drive_p0: the teacher executed these decisions, so
+            # the student's ratio on them is off-policy; the surrogate is the
+            # mean over the student's own decisions only (the teacher loss below
+            # still uses every decision).
+            own = 1.0 - data["teacher_driven"][chunk]
+            surrogate = -(torch.min(unclipped, clipped) * own).sum() / own.sum().clamp(min = 1.0)
+        else:
+            surrogate = -torch.min(unclipped, clipped).mean()
 
     entropy_mean = entropy.mean()
-    loss = -torch.min(unclipped, clipped).mean() - cfg.entropy_coef * entropy_mean
+    loss = surrogate - cfg.entropy_coef * entropy_mean
+
+    # config.teacher_ckpt (teacher.py): the annealed teacher loss on the
+    # student's own decisions. Skipped outright at beta 0, so the update is
+    # then the plain one bit for bit (tests/test_teacher.py).
+    if tlog is not None and mean is not None:
+        import teacher
+        t_loss, t_nll, t_bce = teacher.teacher_loss(policy, mean, data, chunk,
+                                                    float(getattr(cfg, "teacher_stop_weight", 1.0)),
+                                                    float(getattr(cfg, "teacher_stop_pos_weight", 1.0)))
+        if teacher_beta > 0.0 and not getattr(cfg, "teacher_seq", False):
+            loss = loss + teacher_beta * t_loss
+        with torch.no_grad():
+            ts = data["teacher_stop"][chunk]
+            m_s = 0.5 * (torch.tanh(mean[:, MESSAGE_SIZE:]) + 1.0)
+            m_t = 0.5 * (torch.tanh(data["teacher_motor"][chunk]) + 1.0)
+            logit = getattr(policy.actor, "_arrived_logit", None)
+            p = torch.sigmoid(logit.squeeze(-1)) if logit is not None else torch.zeros_like(ts)
+            pos = ts > 0.5
+            vals = {"teacher_motor_nll": float(t_nll), "teacher_stop_bce": float(t_bce),
+                    "teacher_motor_mae": float((m_s - m_t).abs().mean()),
+                    "teacher_stop_rate": float(ts.mean()),
+                    "teacher_driven_frac": (float(data["teacher_driven"][chunk].mean())
+                                            if "teacher_driven" in data else 0.0),
+                    "teacher_p_stop_on_pos": float(p[pos].mean()) if bool(pos.any()) else 0.0,
+                    "teacher_p_stop_on_neg": float(p[~pos].mean()) if bool((~pos).any()) else 0.0}
+        for key, v in vals.items():
+            tlog[key] = tlog.get(key, 0.0) + v
+        tlog["count"] = tlog.get("count", 0) + 1
 
     # Auxiliary supervision of the learned beacon (the transmission phase).
     # The message head must broadcast its own believed position and

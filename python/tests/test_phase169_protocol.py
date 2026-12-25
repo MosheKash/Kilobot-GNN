@@ -1,6 +1,6 @@
 """Phase 169 (stage A): the settle-anchored wavefront protocol.
 
-Four mechanisms, each tested at the level the docs/tuning.md phase-168
+Four mechanisms, each tested at the level the docs/research/tuning.md phase-168
 attribution measured: the peer-ring innovation gate (the receiver stops
 fusing rings the cloud disagrees with), tc_peer_zero (beacon content leaves
 the motor trunk's input), the arrival-latch protection (persistence +
