@@ -85,3 +85,11 @@ def test_belief_accepts_per_robot_heading_noise_tensor():
     seeds = torch.tensor([[1.0 / 1.5, 0.0, 0.0, 0.0], [1.0 / 1.5, 0.0, 0.0, 0.0]])
     out2 = belief_update(out, seeds, gen, heading_noise_scale=h)
     assert out2.shape == p.shape
+
+
+def test_renewal_oracle_preserves_bias_kf_across_visit_reset():
+    import renewal_oracle as RO
+    aux = RO._fresh_aux(0)
+    aux["bias_kf"] = [0.001, 1e-6, 50.0]
+    RO._reset_visit(aux, 100)
+    assert aux["bias_kf"] == [0.001, 1e-6, 50.0]

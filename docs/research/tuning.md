@@ -13427,3 +13427,72 @@ No new experiment. Housekeeping before the first public release.
 - The cell bundle gained the phase 181 and 182 cells, the drawings used with 200 robots, and the summaries of phase 180.
   `analysis/audit_numbers.py` now recomputes all 168 macros in `numbers.tex` (it checked 116 before).
 - `analysis/upstream/alignment.py` and `analysis/upstream/two_filters/` recompute the phase 182 and 180 summaries.
+
+## 2026-12-29 (phase 184): 1D Kalman differential wheel-bias tracker and wall-twist heading-noise guard (`ev_12_bias_kf/`)
+
+**Bottom line.** Adding a 2-float per-robot 1D Kalman tracker for differential wheel bias (`db = bR − bL`, fed by `peak_fix`
+heading corrections, zero extra particles, zero privileged sensors) raises silent D3 `settled<5u` from **0.3223 → 0.4698** on
+CPU `r1–30` (**+0.1475 [+0.1354, +0.1597], 30/30**; median target error **9.31u → 5.51u**). The same 1D Kalman tracker inside
+`renewal_oracle.py` raises the silent oracle on `r1–10` by almost the same amount: **0.3414 → 0.4697** (**+0.1283
+[+0.1014, +0.1553], 10/10**; **8.42u → 5.47u**). The non-privileged wall/corner twist guard (`filter_wall_twist_noise=0.008`)
+alone is neutral at `5u` (`−0.0051 [−0.0150, +0.0047]`) and lowers `stopped` (`−0.0376, 1/30`). Pairing **honest beacons +
+listen-once** (`peer_once_ticks=-1`) with the wheel-bias Kalman filter + twist guard reaches **0.4846 ± 0.0371** on `r1–30`
+— the first statistically significant `5u` communication gain over silence: **+0.0199 [+0.0087, +0.0312] (24/30)** vs
+matched silent (`KF + twist`) and **+0.0148 [+0.0005, +0.0291] (21/30)** vs best silent (`KF` alone).
+
+### Offline diagnosis & prototype (`ev_11_two_filters/evals/d3_silent_r{1,2,3}.raw.npz`, 507 stops)
+
+- Polygon kinematics match Unity to `1.000022` (straight) / `0.999996` (turning), `std = 0.00085`.
+- Differential wheel bias `db = bR − bL` explains nearly all of the bias drift (`true_db_ceil`: `wrong>5` **0.617 → 0.294**,
+  `hdMed` **5.41° → 0.82°**, `errMed` **6.74u → 3.59u**; common-mode speed bias and per-tick random slip are negligible).
+- **Collapsed clouds (`conf ≥ 0.99`, 96% wrong)** also suffer unmodelled **wall/corner collision torque**: `dw ∈ [2.5, 5.0)u`
+  shows 16.6% big twists (`>0.05°/step`) vs 2.9% far from walls; corner `ds ∈ [3.0, 4.5)u` shows 48.6% big / 19.0% huge twists.
+- **Particle filter vs 1D Kalman `db`:**
+  - `db` inside a 256-particle filter suffered sample impoverishment (`wrong>5` **0.686**, worse than baseline `0.617`). Raising
+    to `K=2048` helped (`0.588`, `hdMed` `3.88°`, `AUC` `0.717`, `bCorr` `0.437`).
+  - A fixed `db` bank (7×64, `α=0.02`) only reached `0.609` (`bCorr` `0.515`); weights collapsed (`ESS_M ≈ 1.0–2.0`).
+  - **1D Kalman `db` fed by `PeakHeadingTracker` (0 extra particles)** reached **`wrong>5 = 0.454` (`σ_c=0.015`)**,
+    `hdMed` **`1.76°`**, `R² = 0.621` (`corr = 0.909` on the 86.4% of stopped robots that get a fix). Pairing with the
+    non-privileged wall/corner twist guard (`h_wall = 0.008`, without freezing `s_diff`/KF updates) cut `conf ≥ 0.99` stops
+    from **46 → 3–6** and raised `AUC` **0.393 → 0.633** (`wrong>5 = 0.471–0.475`).
+
+### Implementation & parity (default off; D3 commit `e3288d95ea`)
+
+- New default-off knobs in `config.py` / `launch.py`: `filter_bias_kf` (`False`), `filter_bias_sigma` (`√2·0.001`),
+  `filter_bias_fix_sigma` (`0.015`), `filter_wall_twist_noise` (`0.0`).
+- `belief.py`: accepts per-robot 1D tensor `heading_noise_scale` in `belief_predict` and `_Update.resample`.
+- `observation.py`: `bias_kf_apply` + `wall_twist_heading_noise`; `trainer.py` resets `worker.bias_kf` on arena reset.
+- `renewal_oracle.py`: wires `bias_kf_apply` behind `cfg.filter_bias_kf` (preserving `aux["bias_kf"]` across `_reset_visit`).
+- Bit-identical default-off parity: `d3_off_r1` matches `pa_08` `d3_silent_r1` and `o_off_r1` matches `pa_08` `o_silent_r1`
+  (`final` and all `samples` identical).
+
+### Closed-loop CPU final results (`ev_12_bias_kf/evals/`, 115 JSONs, paired vs `pa_08_cpu_comparators`)
+
+| Arm | `n` | `settled<5u` | `settled<10u` | `settled<20u` | `stopped` | `medErr` | `cov` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Silent renewal oracle (ref) | 30 | 0.3221 ± 0.0277 | 0.5531 | 0.7471 | 0.8705 | 8.66u | 0.6337 |
+| D3 silent (baseline) | 30 | 0.3223 ± 0.0216 | 0.5282 | 0.7221 | 0.8537 | 9.31u | 0.6161 |
+| D3 silent + wheel-bias KF | 30 | **0.4698 ± 0.0306** | **0.6853** | 0.7806 | 0.8501 | **5.51u** | 0.6913 |
+| D3 silent + KF + twist guard | 30 | 0.4647 ± 0.0322 | 0.6524 | 0.7576 | 0.8125 | 5.72u | 0.6914 |
+| D3 honest + once + KF + twist guard | 30 | **0.4846 ± 0.0371** | **0.6955** | **0.7951** | 0.8473 | **5.38u** | **0.7047** |
+| Renewal oracle silent (`r1–10`) | 10 | 0.3414 ± 0.0221 | 0.5666 | 0.7536 | 0.8799 | 8.42u | 0.6296 |
+| Renewal oracle + wheel-bias KF (`r1–10`) | 10 | **0.4697 ± 0.0334** | **0.7099** | **0.8090** | 0.8754 | **5.47u** | **0.7358** |
+
+- `r1–10` extra arm: `D3 honest + once + KF` (no twist guard): `0.476 ± 0.027` vs `silent + KF` `0.470 ± 0.023`
+  (`+0.005 [−0.017, +0.028]`, 7/10; not expanded past `r10`).
+- Repeated honest beacons (no listen-once) on `KF + twist` (`r1–3`): `0.306` vs silent `0.469` (**−0.163, 0/3**); better
+  self-localization alone does not fix repeated-fusion harm.
+- Final paired deltas (exact 95% paired t-CI):
+  - `oracle + KF` vs `oracle silent` (`n=10`): `5u` **`+0.1283 [+0.1014, +0.1553]` (10/10)**; `10u` `+0.1433`, `20u` `+0.0554`, `medErr` `−2.95u` (10/10).
+  - `silent + KF` vs `D3 baseline` (`n=30`): `5u` **`+0.1475 [+0.1354, +0.1597]` (30/30)**; `10u` `+0.1570`, `20u` `+0.0585` (29/30), `medErr` `−3.81u` (30/30), `stopped` `−0.0036`.
+  - `silent + KF + twist` vs `silent + KF` (`n=30`): `5u` `−0.0051 [−0.0150, +0.0047]` (12/30); `10u` `−0.0329`, `20u` `−0.0230`, `stopped` **`−0.0376 [−0.0466, −0.0286]` (1/30)**.
+  - `honest+once + KF + twist` vs `silent + KF + twist` (`n=30`): `5u` **`+0.0199 [+0.0087, +0.0312]` (24/30)**; `10u` `+0.0431` (29/30), `20u` `+0.0374` (28/30), `stopped` `+0.0348` (28/30), `medErr` `−0.34u`.
+  - `honest+once + KF + twist` vs `silent + KF` (`n=30`): `5u` **`+0.0148 [+0.0005, +0.0291]` (21/30)**; `20u` `+0.0145` (26/30), `cov` `+0.0133` (21/30), `stopped` `−0.0028`, `medErr` `−0.13u`.
+  - `D3 honest+once + KF + twist` vs `silent renewal oracle baseline` (`n=30`): `5u` **`+0.1625 [+0.1479, +0.1772]` (30/30)**.
+
+### Next direction (owner note, 2026-12-29)
+
+- Interest in resuming RL experiments focused specifically on **when to talk and when to listen** (receiver-side gating in
+  particular, with D3's motor/stop heads frozen on top of the wheel-bias Kalman filter + twist guard, avoiding the
+  discredited tick-local log-lik credit). Recommended cheap pre-RL check: gate honest broadcasts on having ≥ 1 `bias_kf`
+  update (since the ~14% uncalibrated robots are wrong ~78% vs ~43% calibrated) and sweep simple listen-when-unsure rules.

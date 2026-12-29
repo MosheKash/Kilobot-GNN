@@ -108,6 +108,7 @@ from kinematics import split_tick_motion
 from belief import cloud_loglik, LL_BW_U
 from peak_fix import PEAK_WINDOW, peak_step, segment_angle, in_wall_gap, consistent_correction
 from actor_io import ensure_target, sample_split_event
+from observation import bias_kf_apply
 from simple_oracle import (WALL_NAMES, WALL_TANGENT, TURN_MOTOR, TURN_TARGET_RAD, _true_pose,
                            APPROACH_SLOWDOWN_MIN_SCALE, _steer)
 
@@ -552,7 +553,7 @@ def _fresh_aux(now):
 
 
 def _reset_visit(aux, now):
-    keep = {k: aux[k] for k in ("path_since_fix", "fix_valid", "wheel", "int_l", "int_r", "frame_off",
+    keep = {k: aux[k] for k in ("path_since_fix", "fix_valid", "wheel", "bias_kf", "int_l", "int_r", "frame_off",
                                 "heading_trusted", "head_sigma", "n_renewals") if k in aux}
     aux.clear()
     aux.update(_fresh_aux(now))
@@ -871,6 +872,10 @@ def renewal_oracle_motors(worker, arena_ids, locals_, walls, wall_seed_xy, cfg, 
     calib_sigma_c = float(getattr(cfg, "renewal_calib_sigma_c", 0.03))
     calib_sigma_b = float(getattr(cfg, "renewal_calib_sigma_b", 0.0))
     calib_on = calib_sigma_b > 0.0
+    bias_kf_on = bool(getattr(cfg, "filter_bias_kf", False))
+    bias_kf_sigma = float(getattr(cfg, "filter_bias_sigma", math.sqrt(2.0) * 0.001))
+    bias_kf_fix_sigma = float(getattr(cfg, "filter_bias_fix_sigma", 0.015))
+    bias_kf_c_th = float(cfg.prop_max_speed) / float(cfg.prop_wheelbase)
     calib_jump_max = float(getattr(cfg, "renewal_calib_jump_max", 0.35))
     calib_min_n = int(getattr(cfg, "renewal_calib_min_n", 4))
     sigma_from_heading_max = float(getattr(cfg, "renewal_sigma_from_heading_max", 0.0))
@@ -894,6 +899,8 @@ def renewal_oracle_motors(worker, arena_ids, locals_, walls, wall_seed_xy, cfg, 
         if "wheel" not in aux:
             aux["wheel"] = WheelBiasEstimator(calib_sigma_c, calib_sigma_b if calib_on else 1.0)
             aux["int_l"], aux["int_r"], aux["frame_off"] = 0.0, 0.0, 0.0
+        if bias_kf_on and "bias_kf" not in aux:
+            aux["bias_kf"] = [0.0, bias_kf_sigma * bias_kf_sigma, 0.0]
         move_i = float(move_batch[i])
         # Odometry calibration (oracle-private, WheelBiasEstimator): the
         # executed command's integrals feed the regression, and the current
@@ -906,6 +913,11 @@ def renewal_oracle_motors(worker, arena_ids, locals_, walls, wall_seed_xy, cfg, 
         aux["int_l"] += lm_l * dt_i
         aux["int_r"] += lm_r * dt_i
         drift_comp = aux["wheel"].heading_rate(lm_l, lm_r) * dt_i if calib_on else 0.0
+        if bias_kf_on:
+            bk = aux["bias_kf"]
+            ds_i = 0.5 * (lm_l + lm_r) * bias_kf_c_th * dt_i
+            drift_comp += ds_i * bk[0]
+            bk[2] += ds_i
         aux["frame_off"] += drift_comp
         worker.simple_heading[a][l] += float(dtheta[i]) + drift_comp
         if drift_comp != 0.0:
@@ -1296,6 +1308,8 @@ def renewal_oracle_motors(worker, arena_ids, locals_, walls, wall_seed_xy, cfg, 
                                                   f"err_after_deg={math.degrees(after):.1f}")
                                     aux["frame_off"] += corr
                                     worker.simple_heading[a][l] += corr
+                                    if bias_kf_on and corr != 0.0:
+                                        bias_kf_apply(aux["bias_kf"], corr, bias_kf_fix_sigma)
                                     aux["seg_sum"] += corr * aux["seg_len"]
                                     if aux.get("goal_heading") is not None:
                                         aux["goal_heading"] += corr
