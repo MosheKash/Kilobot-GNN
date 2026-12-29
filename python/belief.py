@@ -246,7 +246,10 @@ def belief_predict(p, x_local, y_local, dtheta, generator, true_heading = None, 
     # position-motivated scale would not. None preserves the unconditional-share
     # behaviour for callers that do not pass it.
     if heading_noise_scale is not None:
-        sig_th = torch.full_like(dth, heading_noise_scale)
+        if torch.is_tensor(heading_noise_scale):
+            sig_th = heading_noise_scale.to(device = dth.device, dtype = dth.dtype).view(-1, 1)
+        else:
+            sig_th = torch.full_like(dth, heading_noise_scale)
     else:
         sig_th = MOTION_NOISE * dth.abs() + NOISE_FLOOR
     nx = torch.randn(p.shape[0], p.shape[1], device = p.device, generator = generator) * sig_xy
@@ -738,8 +741,14 @@ class _Update:
         # magnitude (0.15 rad per resample vs ~0.0003 rad per predict tick), so
         # leaving it unconditional would let every landmark correction destroy an
         # exactly-tracked heading. See docs/research/code-history.md.
-        heading_jitter_scale = self.heading_noise_scale if self.heading_noise_scale is not None else 0.15
-        resampled = resampled + jitter * torch.cat([jxy, jxy, torch.full_like(jxy, heading_jitter_scale)], dim = 2)
+        if self.heading_noise_scale is not None:
+            if torch.is_tensor(self.heading_noise_scale):
+                h_jit = self.heading_noise_scale.to(device = jxy.device, dtype = jxy.dtype).view(n, 1, 1)
+            else:
+                h_jit = torch.full_like(jxy, self.heading_noise_scale)
+        else:
+            h_jit = torch.full_like(jxy, 0.15)
+        resampled = resampled + jitter * torch.cat([jxy, jxy, h_jit], dim = 2)
         self.out = torch.where(do_resample.view(n, 1, 1), resampled, self.p)
 
     # -- injection ---------------------------------------------------------

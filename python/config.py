@@ -1135,6 +1135,18 @@ class Config:
     # ignored message's content from the network (strength stays, as when a silent robot is heard).
     peer_once_ticks: int = 0
     peer_once_deaf: bool = False
+    # Per-robot 1D Kalman differential wheel-bias tracker (default off), fed by
+    # peak_fix heading corrections. Tracks db = bR - bL with prior N(0, sigma^2)
+    # and measurement noise fix_sigma (rad) per applied peak_fix correction.
+    # Uses only commanded motors and wall-seed peak fixes (0 extra particles).
+    filter_bias_kf: bool = False
+    filter_bias_sigma: float = 0.0014142135623730951   # sqrt(2) * 0.001 (half-medium slip bias)
+    filter_bias_fix_sigma: float = 0.015               # rad per peak_fix update
+    # Non-privileged wall/corner-proximity heading-noise bump (default 0 = off):
+    # when commanding motion (0.5*(L+R) > 0.1) and hearing a wall seed in
+    # [2.5, 5.0)u or corner seed in [3.0, 4.5)u (the contact-twist band), use this
+    # heading noise scale (rad/step) on that tick instead of the flat floor.
+    filter_wall_twist_noise: float = 0.0
     # Teacher-guided RL (phase 179). A frozen teacher actor
     # labels the student's OWN decisions during collection: each worker loads it
     # once, rolls the teacher's GRU along every robot's decision stream (its own

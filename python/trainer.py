@@ -262,6 +262,8 @@ class Trainer:
         worker.track_neighbor[k] = {}
         worker.track_seed[k] = {}
         worker.belief[k] = {}
+        if hasattr(worker, "bias_kf"):
+            worker.bias_kf[k] = {}
         worker.pending_find_reward[k] = {}
         worker.step_count[k] = 0
         worker.ep_reward[k] = 0.0

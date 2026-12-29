@@ -395,8 +395,34 @@ def gather_split_state(worker, arena_ids, locals_, seeds_b, walls_b, cfg, rng, r
                 hfix[i] = hs.to(device)
         h0 = torch.atan2(torch.sin(particles[:, :, 2]).mean(dim = 1), torch.cos(particles[:, :, 2]).mean(dim = 1))
         hfix = heading_fix_advance(hfix, h0, x_local, y_local)
-    particles = belief_predict(particles, x_local, y_local, dtheta, rng,
-                               heading_noise_scale = _actor_heading_noise(cfg))
+    h_noise = wall_twist_heading_noise(
+        _actor_heading_noise(cfg), walls_b, seeds_b, last_motor,
+        float(getattr(cfg, "filter_wall_twist_noise", 0.0) or 0.0))
+    bias_kf_on = bool(getattr(cfg, "filter_bias_kf", False))
+    if bias_kf_on:
+        if not hasattr(worker, "bias_kf"):
+            worker.bias_kf = {}
+        sig_b = float(getattr(cfg, "filter_bias_sigma", math.sqrt(2.0) * 0.001))
+        db_l = [0.0] * n
+        c_th = float(cfg.prop_max_speed) / float(cfg.prop_wheelbase)
+        dt_l = (steps.to(torch.float32) * float(cfg.dt_fixed)).tolist()
+        lm_l = last_motor.detach().cpu().tolist()
+        a_bk, l_bk = arena_ids.tolist(), locals_.tolist()
+        for i in range(n):
+            st = worker.bias_kf.setdefault(a_bk[i], {}).get(l_bk[i])
+            if st is None:
+                st = worker.bias_kf[a_bk[i]][l_bk[i]] = [0.0, sig_b * sig_b, 0.0]
+            db_l[i] = st[0]
+            st[2] += 0.5 * (lm_l[i][0] + lm_l[i][1]) * c_th * dt_l[i]
+        db_t = torch.tensor(db_l, dtype = last_motor.dtype, device = device).unsqueeze(1)
+        eff_motor = torch.cat([last_motor[:, 0:1] * (1.0 - 0.5 * db_t),
+                               last_motor[:, 1:2] * (1.0 + 0.5 * db_t)], dim = 1)
+        xp, yp, dthp, _ = split_tick_motion(eff_motor, steps, cfg.prop_max_speed,
+                                            cfg.prop_wheelbase, cfg.dt_fixed)
+        particles = belief_predict(particles, xp, yp, dthp, rng, heading_noise_scale = h_noise)
+    else:
+        particles = belief_predict(particles, x_local, y_local, dtheta, rng,
+                                   heading_noise_scale = h_noise)
     # cfg.filter_pos_noise > 0 (phase 176 diagnostic, default 0 = inert): the
     # renewal oracle's position process noise per unit of travel, applied to
     # the shared filter -- unmodelled motion (contact, slip) the cloud must
@@ -579,7 +605,7 @@ def gather_split_state(worker, arena_ids, locals_, seeds_b, walls_b, cfg, rng, r
                               wall_seed_xy = wall_seed_xy.to(device) if wall_seed_xy is not None else None,
                               arrived_claim_pos = ac_pos, arrived_claim_conf = ac_conf,
                               arrived_claim_valid = ac_valid, arrived_claim_strength = ac_strength,
-                              heading_noise_scale = _actor_heading_noise(cfg),
+                              heading_noise_scale = h_noise,
                               peer_innovation_min = float(getattr(cfg, "peer_innovation_min", 0.0) or 0.0),
                               peer_fix = peer_fix, peer_fix_topk = int(getattr(cfg, "peer_fix_topk", 6)),
                               peer_fix_resid_max = float(getattr(cfg, "peer_fix_resid_max", 1.5)),
@@ -706,6 +732,10 @@ def gather_split_state(worker, arena_ids, locals_, seeds_b, walls_b, cfg, rng, r
             c = tr.step(int(worker.step_count.get(a, 0)), d_sides, mv_l[i], dth_l[i], head_l[i], pf_params)
             if c is not None:
                 corr_l[i] = c
+                if bias_kf_on and c != 0.0:
+                    st = worker.bias_kf.setdefault(a, {}).get(l)
+                    if st is not None:
+                        bias_kf_apply(st, c, float(getattr(cfg, "filter_bias_fix_sigma", 0.015)))
         corr = torch.tensor(corr_l, dtype = torch.float32, device = device)
         applied = corr != 0
         if bool(applied.any()):
@@ -1017,6 +1047,41 @@ def _log_heading_fix(worker, arena_ids, locals_, particles, corr, applied):
         acc["n"] += 1
         acc["before"].append(abs(wrap(float(h[i]) - th)))
         acc["after"].append(abs(wrap(float(h[i] + corr[i]) - th)))
+
+
+def bias_kf_apply(state, corr, fix_sigma, min_h = 5.0, max_corr = 0.35):
+    """1D Kalman update for differential wheel bias db = bR - bL from a peak_fix
+    heading correction. state = [db_mean, db_var, s_diff], mutated in place."""
+    H = state[2]
+    state[2] = 0.0
+    if H > min_h and abs(corr) <= max_corr:
+        S = H * H * state[1] + fix_sigma * fix_sigma
+        gain = state[1] * H / S
+        state[0] += gain * corr
+        state[1] *= (1.0 - gain * H)
+        return True
+    return False
+
+
+def wall_twist_heading_noise(base_h, walls_b, seeds_b, last_motor, wall_twist_noise):
+    """Per-robot heading noise scale with the non-privileged wall/corner twist
+    guard. Returns scalar base_h unchanged when wall_twist_noise <= 0 (default off)."""
+    if wall_twist_noise <= 0.0:
+        return base_h
+    dev = last_motor.device
+    wb = walls_b.to(dev)
+    sb = seeds_b.to(dev)
+    moving = 0.5 * (last_motor[:, 0] + last_motor[:, 1]) > 0.1
+    ws = wb.max(dim = 1).values
+    ss = sb.max(dim = 1).values
+    dw = torch.where(ws > 0, 1.0 / ws.clamp(min = 1e-6) - 1.0, torch.full_like(ws, 99.0))
+    ds = torch.where(ss > 0, 1.0 / ss.clamp(min = 1e-6) - 1.0, torch.full_like(ss, 99.0))
+    near_wall = (dw >= 2.5) & (dw < 5.0)
+    near_corner = (ds >= 3.0) & (ds < 4.5)
+    trig = moving & (near_wall | near_corner)
+    base_val = 0.0 if base_h is None else float(base_h)
+    hi_val = max(base_val, float(wall_twist_noise))
+    return torch.where(trig, torch.full_like(ws, hi_val), torch.full_like(ws, base_val))
 
 
 def _actor_heading_noise(cfg):
