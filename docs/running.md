@@ -20,12 +20,13 @@ model. The models from the project are in [`checkpoints/`](../checkpoints/README
 | `--rep R` | use replicate R, which changes the shape, the spawn and the filter noise |
 | `--ticks N` | episode length, default 8000 |
 | `--silent`, `--honest` | turn an actor's messages off, or replace them with honest beacons |
-| `--radius` | draw each robot's infrared range |
+| `--radius`, `--no-radius` | draw or hide each robot's infrared range (on by default) |
 | `--record` | run without a window and save images and a GIF to `results/vis/` |
 
 The target shape is drawn on the arena floor. Oracle robots change colour with what they are doing. They are
 ivory while looking for a wall, amber along a wall, gold while turning, deep red while heading to their target
-and green once they stop. Actor robots turn green when they stop.
+and green once they stop. Actor robots turn green when they stop. Each robot has a top chevron showing which
+way it is facing.
 
 Without a display, `--record` saves the same episode as pictures, with each robot coloured by how far it ended up
 from its target.

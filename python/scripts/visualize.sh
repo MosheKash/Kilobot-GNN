@@ -20,7 +20,8 @@
 #   --arenas N       arenas side by side, 1-4 (default 1; ~41 robots per arena)
 #   --ticks N        episode length (default 8000, the harness length)
 #   --speed X        Unity time scale (default 3; 1 is real time)
-#   --radius         draw each robot's IR communication radius
+#   --radius         draw each robot's IR communication radius (default on)
+#   --no-radius      hide IR communication radii
 #   --record         no window: run headless, then write a GIF and final frames
 #   --out DIR        output folder (default ../results/vis/<driver>)
 #   --device D       cpu (default) or cuda
@@ -28,7 +29,8 @@
 #
 # Robot colours in the window. Renewal oracle states: ivory = seek wall,
 # amber = wall follow, gold = turn/unstuck, deep red = navigate, green = arrived.
-# Actors: green = stopped. The target shape is drawn on the arena floor.
+# Actors: green = stopped. Each robot has a top chevron showing its facing
+# direction. The target shape is drawn on the arena floor.
 #
 # examples:
 #   ./scripts/visualize.sh oracle
@@ -48,7 +50,7 @@ usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit "
 case "$1" in -h|--help) usage 0;; esac
 
 DRIVER="$1"; shift
-SILENT=0; HONEST=0; REP=""; ARENAS=1; TICKS=8000; SPEED=3; RADIUS=0; RECORD=0
+SILENT=0; HONEST=0; REP=""; ARENAS=1; TICKS=8000; SPEED=3; RADIUS=1; RECORD=0
 OUT=""; DEVICE=cpu; PORT=6400; EXTRA=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -59,6 +61,7 @@ while [ $# -gt 0 ]; do
         --ticks) TICKS="$2"; shift;;
         --speed) SPEED="$2"; shift;;
         --radius) RADIUS=1;;
+        --no-radius) RADIUS=0;;
         --record) RECORD=1;;
         --out) OUT="$2"; shift;;
         --device) DEVICE="$2"; shift;;

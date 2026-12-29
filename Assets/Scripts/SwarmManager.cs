@@ -431,7 +431,28 @@ public class SwarmManager : MonoBehaviour
             GameObject go = Instantiate(seedPrefab, transform.position + lp, Quaternion.identity, transform);
             go.name = "Landmark";
             landmarks.Add(go);
+            if (showCommRadius)
+            {
+                CommRadiusIndicator.Attach(go, IR_RANGE, CommRadiusIndicator.Kind.Seed,
+                                           StaticIndicatorYOffset(go));
+            }
         }
+    }
+
+    float StaticIndicatorYOffset(GameObject go)
+    {
+        // Place static seed/wall-seed discs flat just above the arena floor.
+        float floorTop = floorRenderer != null ? floorRenderer.bounds.max.y : (transform.position.y - 1.5f);
+        return (floorTop + 0.02f) - go.transform.position.y;
+    }
+
+    float KilobotIndicatorYOffset(GameObject go)
+    {
+        // Kilobots spawn at y=0 and settle under gravity with their center 1.0u
+        // above the floor (cylinder height 2.0, scale.y 1.0). Anchor the disc at
+        // floor + 0.04u relative to that resting center so it never slices the body
+        // or drifts with perspective near the screen edges.
+        return -0.96f;
     }
 
     void AddSeed(SeedType type, Vector3 localPos)
@@ -442,7 +463,8 @@ public class SwarmManager : MonoBehaviour
         seeds.Add(seed);
         if (showCommRadius)
         {
-            CommRadiusIndicator.Attach(go, IR_RANGE, CommRadiusIndicator.Kind.Seed);
+            CommRadiusIndicator.Attach(go, IR_RANGE, CommRadiusIndicator.Kind.Seed,
+                                       StaticIndicatorYOffset(go));
         }
     }
 
@@ -527,7 +549,7 @@ public class SwarmManager : MonoBehaviour
             CommRadiusIndicator.Kind ringKind = nearCorner
                 ? CommRadiusIndicator.Kind.WallSeedNearCorner
                 : CommRadiusIndicator.Kind.WallSeed;
-            CommRadiusIndicator.Attach(go, IR_RANGE, ringKind);
+            CommRadiusIndicator.Attach(go, IR_RANGE, ringKind, StaticIndicatorYOffset(go));
         }
     }
 
@@ -589,15 +611,19 @@ public class SwarmManager : MonoBehaviour
             // stagger heartbeat phases so a whole arena does not decide in lockstep
             agent.lastDecisionStep = envStep - (heartbeatTicks > 0 ? Random.Range(0, heartbeatTicks) : 0);
             kilobots.Add(agent);
+            agent.headingRenderer = HeadingIndicator.Attach(go);
             if (showCommRadius)
             {
-                agent.ringRenderer = CommRadiusIndicator.Attach(go, IR_RANGE, CommRadiusIndicator.Kind.Kilobot);
-                // The ring tracks the body colour (KilobotAgent.SetVisualState),
-                // which Python only calls when KILOBOT_ORACLE_SEND_VISUAL_STATE
-                // is on -- without this, a run with that flag off leaves a fresh
-                // ring on whatever colour BuildMaterial gave it. State 0
-                // (go_north) is correct regardless of the flag: it is what every
-                // robot's oracle state starts as.
+                CommRadiusIndicator.Visual vis = CommRadiusIndicator.Attach(
+                    go, IR_RANGE, CommRadiusIndicator.Kind.Kilobot, KilobotIndicatorYOffset(go));
+                agent.ringRenderer = vis.ringRenderer;
+                agent.ringFillRenderer = vis.fillRenderer;
+            }
+            if (SystemInfo.graphicsDeviceType != UnityEngine.Rendering.GraphicsDeviceType.Null)
+            {
+                // Initialise body, ring, and heading indicator to state 0 (warm ivory)
+                // even when KILOBOT_ORACLE_SEND_VISUAL_STATE is off. Skipped on headless
+                // players so training/eval never allocate per-robot material instances.
                 agent.SetVisualState(0);
             }
         }
@@ -799,6 +825,7 @@ public class SwarmManager : MonoBehaviour
         // .material (not .sharedMaterial) makes a per-object instance the first time it
         // is touched, so this cannot bleed into other arenas that started from the same
         // material asset
+        tex.filterMode = FilterMode.Point;
         floorRenderer.material.mainTexture = tex;
     }
 

@@ -31,6 +31,7 @@ public class SceneBootstrap : MonoBehaviour
         int n = ResolveArenaCount();
         Debug.Log("SceneBootstrap: spawning " + n + " arenas");
         SpawnArenas(n);
+        BackdropSetup.Apply(managers);
 
         GameObject beatGo = Instantiate(heartbeatPrefab);
         HeartbeatAgent beat = beatGo.GetComponent<HeartbeatAgent>();

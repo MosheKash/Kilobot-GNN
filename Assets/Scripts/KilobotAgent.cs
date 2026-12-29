@@ -29,15 +29,20 @@ public class KilobotAgent : Agent
     BufferSensorComponent bufferSensor;
     Renderer bodyRenderer;
     [HideInInspector] public Renderer ringRenderer;
+    [HideInInspector] public Renderer ringFillRenderer;
+    [HideInInspector] public Renderer headingRenderer;
 
     public override void Initialize()
     {
         movement = GetComponent<KilobotMovement>();
         bufferSensor = GetComponent<BufferSensorComponent>();
-        // GetComponentInChildren, not GetComponent: robust regardless of
-        // whether the visible mesh sits on this object or a child, which is
-        // the more common layout for a robot body + wheels/parts hierarchy
-        bodyRenderer = GetComponentInChildren<Renderer>();
+        // Prefer the root body Renderer so attached visual children (comm radius
+        // ring, heading chevron) can never hijack bodyRenderer.
+        bodyRenderer = GetComponent<Renderer>();
+        if (bodyRenderer == null)
+        {
+            bodyRenderer = GetComponentInChildren<Renderer>();
+        }
     }
 
     // Two deliberate colour families:
@@ -97,6 +102,15 @@ public class KilobotAgent : Agent
         {
             float ringAlpha = ringRenderer.material.color.a;
             ringRenderer.material.color = new Color(c.r, c.g, c.b, ringAlpha);
+        }
+        if (ringFillRenderer != null)
+        {
+            float fillAlpha = ringFillRenderer.material.color.a;
+            ringFillRenderer.material.color = new Color(c.r, c.g, c.b, fillAlpha);
+        }
+        if (headingRenderer != null)
+        {
+            headingRenderer.material.color = HeadingIndicator.PickContrastColor(c);
         }
     }
 
