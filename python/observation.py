@@ -13,6 +13,7 @@ Those live in actor_io.py (the act
 loop). Names still resolve from actor_io for backward compatibility.
 """
 
+from collections import OrderedDict
 import math
 import numpy as np
 import torch
@@ -22,7 +23,7 @@ from belief import (belief_init, belief_predict, belief_update, belief_read, bel
                     LOCALIZED_CONF_THRESHOLD, SEED_LAYOUTS, TRIANGULATE_MIN_READINGS,
                     HEADING_NOISE_SCALE, IR_RANGE, WALL_SPACING, _matched_generator,
                     HEADING_FIX_STATE_SIZE, heading_fix_advance, heading_fix_apply, cloud_loglik)
-from kilobot_gnn import SEED_SIZE, WALL_SIZE, MESSAGE_SIZE, MOTOR_SIZE, DB_ROW_SIZE, DB_CAPACITY, NODE_FEATURES, priv_cols, SPLIT_SEED_OFFSET, SPLIT_WALL_OFFSET, PROP_CONF_POS
+from kilobot_gnn import SEED_SIZE, WALL_SIZE, MESSAGE_SIZE, MOTOR_SIZE, DB_ROW_SIZE, DB_CAPACITY, NODE_FEATURES, priv_cols, SPLIT_SEED_OFFSET, SPLIT_WALL_OFFSET, PROP_CONF_POS, PEER_RECENCY_SIZE, TALK_RECENCY_SIZE
 from kinematics import dead_reckon, split_tick_motion, split_track_update, split_track_read
 import evidence
 import peak_fix
@@ -613,6 +614,8 @@ def gather_split_state(worker, arena_ids, locals_, seeds_b, walls_b, cfg, rng, r
                               peer_inject_ok = peer_inject_ok, peer_injected = peer_injected,
                               peer_trust = peer_trust,
                               hop_k = hop_k)
+    rec_on = bool(getattr(cfg, "peer_recency_gate", False))
+    rec_col = None
     if peer_event is not None and getattr(cfg, "peer_fusion", "ring") == "ring" and not evidence_on:
         # The shared peer fusion (belief.peer_ring_fuse; phase 176, the same
         # rule every oracle uses): the tick's ONE drawn reception, if it was a
@@ -631,58 +634,35 @@ def gather_split_state(worker, arena_ids, locals_, seeds_b, walls_b, cfg, rng, r
             (is_lm & bool(getattr(cfg, "landmarks", False))) |
             ((~is_lm) & (~is_ceil) & (msg[:, 2] >= _belief_mod.PEER_CONF_MIN)))
         once = int(getattr(cfg, "peer_once_ticks", 0))
+        if rec_on:
+            rec_col = peer_recency_read_and_touch(worker, arena_ids, locals_, ev, is_lm, is_ceil, cfg, device)
         if once != 0:
             use = use & ~peer_once_ignored(worker, arena_ids, locals_, ev[:, MESSAGE_SIZE + 1], cfg).to(use.device)
-        fuse_log = float(getattr(cfg, "info_reward", 0.0)) > 0.0 or getattr(cfg, "filter_err_log", False)
-        if fuse_log:
-            # DIAGNOSTIC (PEER_FUSE every 1000 ticks): how many receptions were
-            # peers, how many claimed conf >= PEER_CONF_MIN, how many the ring
-            # actually moved, and the mean claimed conf / own conf of senders
-            fs = worker.__dict__.setdefault("_fuse_stats", {"heard": 0, "conf_ok": 0, "moved": 0, "conf_sum": 0.0})
-            heard_peer = (strength > 0) & (~is_lm) & (~is_ceil)
-            fs["heard"] += int(heard_peer.sum())
-            fs["conf_ok"] += int((heard_peer & (msg[:, 2] >= _belief_mod.PEER_CONF_MIN)).sum())
-            fs["conf_sum"] += float(msg[:, 2][heard_peer].sum())
-        p_probe = particles
-        if bool(use.any()):
-            d_meas = _belief_mod._range_from_strength(strength.clamp(min = 1e-6))
-            p_without = particles
-            # receiver-safety variant (phase 178 V3; None = the phase-176 rule)
-            safety = _belief_mod.peer_safety_args(cfg)
-            if safety is not None and safety["mode"] == "two_agree":
-                hold_keys = [(int(arena_ids[i]), int(locals_[i])) for i in range(n)]
-                hold_store = worker.__dict__.setdefault("_peer_hold", {})
-                hold = _belief_mod.peer_hold_gather(hold_store, hold_keys, device)
-                now_t = torch.tensor([float(worker.step_count.get(int(a), 0)) for a in arena_ids], device = device)
-                safety = _belief_mod.peer_safety_args(cfg, hold, now_t, ev[:, MESSAGE_SIZE + 1])
-            particles = _belief_mod.peer_ring_fuse(particles, msg[:, 0:2], msg[:, 2].clamp(0.0, 1.0),
-                                                   d_meas, use, rng, safety = safety)
-            if safety is not None and safety["mode"] == "two_agree":
-                _belief_mod.peer_hold_scatter(hold_store, hold_keys, hold)
-            if once != 0:
-                # only a claim that actually moved the cloud counts as used
-                moved = (particles != p_without).flatten(1).any(dim = 1) & use
-                store = worker.__dict__.setdefault("_peer_once", {})
-                for i in torch.nonzero(moved).flatten().tolist():
-                    a = int(arena_ids[i])
-                    store[(a, int(locals_[i]), int(ev[i, MESSAGE_SIZE + 1]))] = int(worker.step_count.get(a, 0))
-            if fuse_log:
-                fs["moved"] += int(((particles - p_without).abs().sum(dim = (1, 2)) > 0).sum())
-            if float(getattr(cfg, "info_reward", 0.0)) > 0.0 and ev.shape[1] > MESSAGE_SIZE + 1:
-                _credit_info(worker, arena_ids, locals_, p_without, particles,
-                             use & ~is_lm, ev[:, MESSAGE_SIZE + 1], cfg)
-        if getattr(cfg, "credit_probe", False) and hasattr(worker, "snapshot"):
-            # DIAGNOSTIC (credit_probe.py, phase 178 V1/V2; reads true pose):
-            # every robot-sender reception this tick, fused or not, with the
-            # cloud around the fusion call; draws nothing, writes nothing
-            import credit_probe
-            sid = ev[:, MESSAGE_SIZE + 1] if ev.shape[1] > MESSAGE_SIZE + 1 else None
-            heard_rb = (strength > 0) & (~is_lm) & (~is_ceil)
-            if sid is not None:
-                heard_rb = heard_rb & (sid > 0) & (sid < 100000)
-            credit_probe.record(worker, arena_ids, locals_, p_probe, particles, heard_rb, msg[:, 0:2],
-                                msg[:, 2].clamp(0.0, 1.0),
-                                _belief_mod._range_from_strength(strength.clamp(min = 1e-6)), sid, cfg)
+        if getattr(cfg, "peer_listen_uncalibrated_only", False):
+            cal = torch.tensor([bias_kf_has_update(worker, int(arena_ids[i]), int(locals_[i]))
+                                for i in range(n)], dtype = torch.bool, device = use.device)
+            use = use & ~cal
+        min_fp = float(getattr(cfg, "peer_listen_min_fix_path_u", 0.0) or 0.0)
+        if min_fp > 0.0:
+            trackers = getattr(worker, "peak_fix", {})
+            ok_fp = []
+            for i in range(n):
+                tr = trackers.get(int(arena_ids[i]), {}).get(int(locals_[i]))
+                fp = (tr.path - tr.last_fix_path) if tr is not None else 0.0
+                ok_fp.append(fp >= min_fp)
+            use = use & torch.tensor(ok_fp, dtype = torch.bool, device = use.device)
+        if getattr(cfg, "recv_gate", False):
+            # Defer ring fusion until actor_io.act runs the policy on THIS
+            # tick's tc/prop/recency, so slot 3's gate applies to the EXACT
+            # message it just looked up (zero decision staleness).
+            worker._pending_peer_fuse = {
+                "ev": ev, "use": use, "is_lm": is_lm, "is_ceil": is_ceil,
+                "msg": msg, "strength": strength, "rec_on": rec_on,
+            }
+        else:
+            particles = _apply_peer_ring_fuse(
+                worker, arena_ids, locals_, particles, ev, use, is_lm, is_ceil,
+                msg, strength, rec_on, None, cfg, rng, device)
     if hfix_on:
         mean_xy = particles[:, :, :2].mean(dim = 1) * ARENA_HALF
         corr, applied, hfix = heading_fix_apply(
@@ -735,7 +715,9 @@ def gather_split_state(worker, arena_ids, locals_, seeds_b, walls_b, cfg, rng, r
                 if bias_kf_on and c != 0.0:
                     st = worker.bias_kf.setdefault(a, {}).get(l)
                     if st is not None:
-                        bias_kf_apply(st, c, float(getattr(cfg, "filter_bias_fix_sigma", 0.015)))
+                        if bias_kf_apply(st, c, float(getattr(cfg, "filter_bias_fix_sigma", 0.015))):
+                            upd = worker.__dict__.setdefault("bias_kf_updates", {}).setdefault(a, {})
+                            upd[l] = upd.get(l, 0) + 1
         corr = torch.tensor(corr_l, dtype = torch.float32, device = device)
         applied = corr != 0
         if bool(applied.any()):
@@ -1007,6 +989,12 @@ def gather_split_state(worker, arena_ids, locals_, seeds_b, walls_b, cfg, rng, r
                 col[i, 0] = max(ro[0], 1e-3) / PEAK_OFFSET_UNIT
                 col[i, 1] = max(-PEAK_ALPHA_CLAMP, min(PEAK_ALPHA_CLAMP, ro[1]))
         prop_b = torch.cat([prop_b, col], dim = 1)
+    if rec_on:
+        if rec_col is None:
+            rec_col = torch.zeros(n, PEER_RECENCY_SIZE, device = device)
+        prop_b = torch.cat([prop_b, rec_col.to(device)], dim = 1)
+    if getattr(cfg, "talk_recency_gate", False):
+        prop_b = torch.cat([prop_b, talk_recency_read(worker, arena_ids, locals_, cfg, device)], dim = 1)
     return h_prev, prop_b
 
 
@@ -1061,6 +1049,20 @@ def bias_kf_apply(state, corr, fix_sigma, min_h = 5.0, max_corr = 0.35):
         state[1] *= (1.0 - gain * H)
         return True
     return False
+
+
+def bias_kf_has_update(worker, a, l):
+    """True when robot (a, l) has had at least one accepted bias_kf update."""
+    return int(getattr(worker, "bias_kf_updates", {}).get(int(a), {}).get(int(l), 0)) > 0
+
+
+def bias_kf_features(worker, a, l):
+    """Per-robot bias_kf state for gate conditioning: (db_mean, db_var, s_diff, n_updates, calibrated)."""
+    st = getattr(worker, "bias_kf", {}).get(int(a), {}).get(int(l))
+    n_upd = int(getattr(worker, "bias_kf_updates", {}).get(int(a), {}).get(int(l), 0))
+    if st is None:
+        return (0.0, 0.0, 0.0, n_upd, n_upd > 0)
+    return (float(st[0]), float(st[1]), float(st[2]), n_upd, n_upd > 0)
 
 
 def wall_twist_heading_noise(base_h, walls_b, seeds_b, last_motor, wall_twist_noise):
@@ -1174,6 +1176,127 @@ def sample_split_event(seeds, walls, rows, valid, cfg, rng, wall_seed_xy = None,
     return tc, seed_part, wall_part, wall_seed_xy_part
 
 
+def _apply_peer_ring_fuse(worker, arena_ids, locals_, particles, ev, use, is_lm, is_ceil,
+                          msg, strength, rec_on, ring_trust, cfg, rng, device):
+    """Execute one tick's shared peer_ring_fuse step (plus peer_once, recency
+    fused-timestamp, credit_probe, and info_reward bookkeeping)."""
+    import belief as _belief_mod
+    n = len(arena_ids)
+    once = int(getattr(cfg, "peer_once_ticks", 0))
+    fuse_log = float(getattr(cfg, "info_reward", 0.0)) > 0.0 or getattr(cfg, "filter_err_log", False)
+    if fuse_log:
+        fs = worker.__dict__.setdefault("_fuse_stats", {"heard": 0, "conf_ok": 0, "moved": 0, "conf_sum": 0.0})
+        heard_peer = (strength > 0) & (~is_lm) & (~is_ceil)
+        fs["heard"] += int(heard_peer.sum())
+        fs["conf_ok"] += int((heard_peer & (msg[:, 2] >= _belief_mod.PEER_CONF_MIN)).sum())
+        fs["conf_sum"] += float(msg[:, 2][heard_peer].sum())
+    p_probe = particles
+    if bool(use.any()):
+        d_meas = _belief_mod._range_from_strength(strength.clamp(min = 1e-6))
+        p_without = particles
+        safety = _belief_mod.peer_safety_args(cfg)
+        if safety is not None and safety["mode"] == "two_agree":
+            hold_keys = [(int(arena_ids[i]), int(locals_[i])) for i in range(n)]
+            hold_store = worker.__dict__.setdefault("_peer_hold", {})
+            hold = _belief_mod.peer_hold_gather(hold_store, hold_keys, device)
+            now_t = torch.tensor([float(worker.step_count.get(int(a), 0)) for a in arena_ids], device = device)
+            safety = _belief_mod.peer_safety_args(cfg, hold, now_t, ev[:, MESSAGE_SIZE + 1])
+        particles = _belief_mod.peer_ring_fuse(particles, msg[:, 0:2], msg[:, 2].clamp(0.0, 1.0),
+                                               d_meas, use, rng, safety = safety, peer_trust = ring_trust)
+        if safety is not None and safety["mode"] == "two_agree":
+            _belief_mod.peer_hold_scatter(hold_store, hold_keys, hold)
+        if once != 0 or rec_on:
+            moved = (particles != p_without).flatten(1).any(dim = 1) & use
+            if once != 0:
+                store = worker.__dict__.setdefault("_peer_once", {})
+                for i in torch.nonzero(moved).flatten().tolist():
+                    a = int(arena_ids[i])
+                    store[(a, int(locals_[i]), int(ev[i, MESSAGE_SIZE + 1]))] = int(worker.step_count.get(a, 0))
+            if rec_on:
+                peer_recency_mark_fused(worker, arena_ids, locals_, ev[:, MESSAGE_SIZE + 1], moved, cfg)
+        if fuse_log:
+            fs["moved"] += int(((particles - p_without).abs().sum(dim = (1, 2)) > 0).sum())
+        if float(getattr(cfg, "info_reward", 0.0)) > 0.0 and ev.shape[1] > MESSAGE_SIZE + 1:
+            _credit_info(worker, arena_ids, locals_, p_without, particles,
+                         use & ~is_lm, ev[:, MESSAGE_SIZE + 1], cfg)
+    if getattr(cfg, "credit_probe", False) and hasattr(worker, "snapshot"):
+        import credit_probe
+        sid = ev[:, MESSAGE_SIZE + 1] if ev.shape[1] > MESSAGE_SIZE + 1 else None
+        heard_rb = (strength > 0) & (~is_lm) & (~is_ceil)
+        if sid is not None:
+            heard_rb = heard_rb & (sid > 0) & (sid < 100000)
+        credit_probe.record(worker, arena_ids, locals_, p_probe, particles, heard_rb, msg[:, 0:2],
+                            msg[:, 2].clamp(0.0, 1.0),
+                            _belief_mod._range_from_strength(strength.clamp(min = 1e-6)), sid, cfg)
+    return particles
+
+
+def apply_pending_peer_fuse(worker, arena_ids, locals_, ring_trust, cfg, rng):
+    """Apply the peer_ring_fuse deferred by gather_split_state using this
+    tick's just-computed recv_gate trust vector (zero decision staleness)."""
+    pend = worker.__dict__.pop("_pending_peer_fuse", None)
+    if pend is None:
+        return False
+    a_l, l_l = arena_ids.tolist(), locals_.tolist()
+    dev = pend["ev"].device
+    keep = [i for i in range(len(a_l))
+            if int(a_l[i]) in worker.belief and int(l_l[i]) in worker.belief[int(a_l[i])]]
+    if not keep:
+        return False
+    particles = torch.stack([worker.belief[int(a_l[i])][int(l_l[i])] for i in keep]).to(dev)
+    if len(keep) == len(a_l):
+        a_use, l_use = arena_ids, locals_
+        ev, use, is_lm, is_ceil = pend["ev"], pend["use"], pend["is_lm"], pend["is_ceil"]
+        msg, strength = pend["msg"], pend["strength"]
+        trust = ring_trust.detach().to(dev)
+    else:
+        ix = torch.as_tensor(keep, device = dev)
+        a_use = arena_ids[ix]
+        l_use = locals_[ix]
+        ev = pend["ev"][ix]
+        use = pend["use"][ix]
+        is_lm = pend["is_lm"][ix]
+        is_ceil = pend["is_ceil"][ix]
+        msg = pend["msg"][ix]
+        strength = pend["strength"][ix]
+        trust = ring_trust.detach().to(dev)[ix]
+    usable = use
+    if getattr(cfg, "recv_gate_hard", True):
+        # accept/reject: a rejected claim leaves the cloud and every "fused" record alone
+        use = use & (trust >= 0.5)
+        trust = None
+    st = gate_stats(worker)
+    st["claims"] += int(usable.sum())
+    st["claims_rejected"] += int((usable & ~use).sum())
+    particles = _apply_peer_ring_fuse(
+        worker, a_use, l_use, particles, ev, use, is_lm, is_ceil,
+        msg, strength, pend["rec_on"], trust, cfg, rng, dev)
+    for i, orig in enumerate(keep):
+        worker.belief[int(a_l[orig])][int(l_l[orig])] = particles[i].detach().clone()
+    return True
+
+
+def gate_stats(worker):
+    """Counters behind the GATE_STATS line and eval_closed_loop's gate_stats: how
+    often each learned gate actually acted, and how often the sender memory forgot."""
+    return worker.__dict__.setdefault("_gate_stats", {
+        "claims": 0, "claims_rejected": 0, "beacons": 0, "beacons_vetoed": 0,
+        "first_heard": 0, "evicted": 0, "reheard_after_evict": 0})
+
+
+def talk_recency_read(worker, arena_ids, locals_, cfg, device):
+    """(n, TALK_RECENCY_SIZE): [spoke_before, ticks since this robot last broadcast
+    a usable claim / peer_recency_scale_ticks, clamped at 1]; (0, 1) before the first."""
+    scale = max(float(getattr(cfg, "peer_recency_scale_ticks", 1000.0)), 1e-6)
+    out = torch.zeros(len(arena_ids), TALK_RECENCY_SIZE, device = device)
+    store = getattr(worker, "talk_recency", {})
+    for i, (a, l) in enumerate(zip(arena_ids.tolist(), locals_.tolist())):
+        last = store.get(int(a), {}).get(int(l))
+        out[i, 0] = 0.0 if last is None else 1.0
+        out[i, 1] = 1.0 if last is None else min(max(worker.step_count.get(int(a), 0) - last, 0) / scale, 1.0)
+    return out
+
+
 def peer_once_ignored(worker, arena_ids, locals_, sender_id, cfg):
     """(n,) bool: this tick's drawn sender is a robot whose claim the receiver has already fused, and
     cfg.peer_once_ticks says to ignore it (listen-once, phase 181). Landmarks and wall seeds never count."""
@@ -1189,3 +1312,110 @@ def peer_once_ignored(worker, arena_ids, locals_, sender_id, cfg):
         last = store.get((a, int(locals_[i]), int(s)))
         out[i] = last is not None and (once < 0 or int(worker.step_count.get(a, 0)) - last < once)
     return out
+
+
+def _recency_table(worker, a, l):
+    root = worker.__dict__.setdefault("peer_recency", {})
+    per_arena = root.setdefault(int(a), {})
+    tbl = per_arena.get(int(l))
+    if tbl is None:
+        tbl = per_arena[int(l)] = OrderedDict()
+    return tbl
+
+
+def _recency_put(tbl, sid, last_heard, last_fused, capacity):
+    tbl[sid] = (int(last_heard), None if last_fused is None else int(last_fused))
+    tbl.move_to_end(sid)
+    while len(tbl) > capacity:
+        tbl.popitem(last = False)
+
+
+def peer_recency_lookup(worker, a, l, sender_id, now, scale_ticks):
+    """Read [heard_before, dt_last_heard, fused_before, dt_last_fused] for one
+    robot sender without mutating the LRU table."""
+    tbl = getattr(worker, "peer_recency", {}).get(int(a), {}).get(int(l))
+    if not tbl or int(sender_id) not in tbl:
+        return (0.0, 1.0, 0.0, 1.0)
+    lh, lf = tbl[int(sender_id)]
+    scale = max(float(scale_ticks), 1e-6)
+    dt_h = min(max(float(now - lh), 0.0) / scale, 1.0)
+    if lf is None:
+        return (1.0, dt_h, 0.0, 1.0)
+    dt_f = min(max(float(now - lf), 0.0) / scale, 1.0)
+    return (1.0, dt_h, 1.0, dt_f)
+
+
+def peer_recency_read_and_touch(worker, arena_ids, locals_, ev, is_lm, is_ceil, cfg, device):
+    """(n, PEER_RECENCY_SIZE) local per-sender recency features for this tick's
+    peer event, read BEFORE updating last_heard_tick in each robot's bounded
+    LRU table (strictly local, never transmitted). Non-robot events (heartbeat,
+    wall, seed, landmark) produce all zeros and never touch the table."""
+    n = len(arena_ids)
+    out = torch.zeros(n, PEER_RECENCY_SIZE, device = device)
+    if ev.shape[1] <= MESSAGE_SIZE + 1:
+        return out
+    cap = max(1, int(getattr(cfg, "peer_recency_capacity", 16)))
+    scale = max(float(getattr(cfg, "peer_recency_scale_ticks", 1000.0)), 1e-6)
+    strength = ev[:, MESSAGE_SIZE].detach().cpu().tolist()
+    sids = ev[:, MESSAGE_SIZE + 1].detach().cpu().tolist()
+    lm_l = is_lm.detach().cpu().tolist()
+    ceil_l = is_ceil.detach().cpu().tolist()
+    a_l = arena_ids.tolist()
+    l_l = locals_.tolist()
+    for i in range(n):
+        if strength[i] <= 0.0 or lm_l[i] or ceil_l[i]:
+            continue
+        sid = int(round(sids[i]))
+        if not 0 < sid < 100000:
+            continue
+        a, l = int(a_l[i]), int(l_l[i])
+        now = int(worker.step_count.get(a, 0))
+        tbl = _recency_table(worker, a, l)
+        prev = tbl.get(sid)
+        if prev is None:
+            out[i, 0] = 0.0
+            out[i, 1] = 1.0
+            out[i, 2] = 0.0
+            out[i, 3] = 1.0
+            st = gate_stats(worker)
+            gone = worker.__dict__.setdefault("_recency_evicted", {}).setdefault(a, set())   # diagnostic only
+            st["first_heard"] += 1
+            if (l, sid) in gone:
+                st["reheard_after_evict"] += 1
+            if len(tbl) >= cap:
+                st["evicted"] += 1
+                gone.add((l, next(iter(tbl))))
+            _recency_put(tbl, sid, now, None, cap)
+        else:
+            lh, lf = prev
+            out[i, 0] = 1.0
+            out[i, 1] = min(max(float(now - lh), 0.0) / scale, 1.0)
+            if lf is None:
+                out[i, 2] = 0.0
+                out[i, 3] = 1.0
+            else:
+                out[i, 2] = 1.0
+                out[i, 3] = min(max(float(now - lf), 0.0) / scale, 1.0)
+            _recency_put(tbl, sid, now, lf, cap)
+    return out
+
+
+def peer_recency_mark_fused(worker, arena_ids, locals_, sender_id, moved_mask, cfg):
+    """Record last_fused_tick = now for robot senders whose claim moved the cloud."""
+    idxs = torch.nonzero(moved_mask).flatten().tolist()
+    if not idxs:
+        return
+    cap = max(1, int(getattr(cfg, "peer_recency_capacity", 16)))
+    sids = sender_id.detach().cpu().tolist()
+    a_l = arena_ids.tolist()
+    l_l = locals_.tolist()
+    for i in idxs:
+        sid = int(round(sids[i]))
+        if not 0 < sid < 100000:
+            continue
+        a, l = int(a_l[i]), int(l_l[i])
+        now = int(worker.step_count.get(a, 0))
+        tbl = _recency_table(worker, a, l)
+        prev = tbl.get(sid)
+        lh = now if prev is None else prev[0]
+        _recency_put(tbl, sid, lh, now, cap)

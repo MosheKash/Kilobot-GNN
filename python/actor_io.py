@@ -22,6 +22,7 @@ from belief import (belief_read, belief_conf, belief_track_anchor, ANCHOR_STATE_
                     _matched_generator)
 from kilobot_gnn import SEED_SIZE, WALL_SIZE, MESSAGE_SIZE, MOTOR_SIZE, NODE_FEATURES, priv_cols, SPLIT_SEED_OFFSET, SPLIT_WALL_OFFSET, closed_form_arrived, PROP_DIST_T, PROP_CONF_POS
 from kinematics import dead_reckon, split_tick_motion, split_track_update, split_track_read
+import belief
 import evidence
 import observation
 # re-exported: these used to be defined in this module and other modules still
@@ -460,6 +461,43 @@ def _belief_heading(worker, arena_ids, locals_, n, device):
     return belief_heading
 
 
+def _write_honest_beacon(action_row, prop_row, worker, cfg, a, l, stopped):
+    """Write honest beacon readout (slots 0-2) under belief_comms, applying
+    sender eligibility gates and slot-6 learned_veto without touching slot 3."""
+    min_conf = float(getattr(cfg, "beacon_anchored_min_conf", 0.0) or 0.0)
+    if min_conf > 0.0:
+        anchored = worker.belief_ever_anchored.get(a, {}).get(l, False)
+        if (not anchored) or float(prop_row[PROP_CONF_POS]) < min_conf:
+            action_row[0] = 0.0
+            action_row[1] = 0.0
+            action_row[2] = 0.0
+        else:
+            action_row[0] = float(prop_row[8])
+            action_row[1] = float(prop_row[9])
+            action_row[2] = float(prop_row[12] * prop_row[13])
+    elif getattr(cfg, "beacon_arrived_only", False) and not stopped:
+        action_row[0] = 0.0
+        action_row[1] = 0.0
+        action_row[2] = 0.0
+    else:
+        action_row[0] = float(prop_row[8])
+        action_row[1] = float(prop_row[9])
+        action_row[2] = float(prop_row[12] * prop_row[13])
+    if (getattr(cfg, "beacon_require_bias_kf", False)
+            and not observation.bias_kf_has_update(worker, a, l)):
+        action_row[0] = 0.0
+        action_row[1] = 0.0
+        action_row[2] = 0.0
+    if (getattr(cfg, "learned_veto", False)
+            and not getattr(cfg, "evidence_comms", False)
+            and float(action_row[6]) < 0.0):
+        # Allow the slot-6 talk gate (learned_veto) to silence plain
+        # honest beacons without clobbering slot 3 (recv_gate).
+        action_row[0] = 0.0
+        action_row[1] = 0.0
+        action_row[2] = 0.0
+
+
 def _write_claim_broadcast(action_row, worker, a, l, arrived):
     """Broadcast this robot's own committed target and arrival, slots 3-7.
 
@@ -816,6 +854,12 @@ def act(buffer, policy, worker, decision_steps, cfg, rng, deterministic = False,
                       if getattr(cfg, "use_closed_form_arrived", False) else None)
         action, env_action, log_prob, h_new = policy.act_batch_split(
             tc_b, prop_b, h_prev, deterministic=deterministic)
+        # config.recv_gate (zero staleness): apply the deferred peer_ring_fuse
+        # immediately using THIS tick's slot-3 trust gate, computed from the
+        # exact sender in tc_b/prop_b/peer_recency.
+        if getattr(cfg, "recv_gate", False) and getattr(worker, "_pending_peer_fuse", None) is not None:
+            ring_trust = 0.5 * (env_action[:, 3] + 1.0)
+            observation.apply_pending_peer_fuse(worker, arena_ids, locals_, ring_trust, cfg, rng)
         # config.stop_sampled: the stop decision as a sampled action of the
         # stochastic policy, its log-prob part of the joint one PPO scores.
         stop_hold = None
@@ -966,47 +1010,7 @@ def act(buffer, policy, worker, decision_steps, cfg, rng, deterministic = False,
                         actions[idx][s] = float(hp[s] + 1)
         elif (split_obs_actor and getattr(cfg, "belief_comms", False)
                 and not getattr(cfg, "belief_comms_learned", False)):
-            # cfg.beacon_arrived_only: moving robots stay SILENT, explicitly
-            # zeroed -- a head_msg output left in slots 0-2 would be random
-            # noise that can clear PEER_CONF_MIN and fuse a garbage ring into
-            # every nearby receiver's filter, which is worse than no channel
-            # at all. A robot whose (protected) arrival latch has fired
-            # broadcasts its believed position: it has stopped, accumulates
-            # no further dead-reckoning drift, and its claim is accurate to
-            # ~the settle radius -- a mobile seed, not gossip.
-            min_conf = float(getattr(cfg, "beacon_anchored_min_conf", 0.0) or 0.0)
-            if min_conf > 0.0:
-                # Stage 2b sender gate: broadcast from OUT IN THE ARENA, not
-                # only from the shape. Eligibility = anchored this episode
-                # (one direct seed/wall sighting -- no chained hearsay) AND
-                # own belief confidence at or above the bar. Measured reason
-                # (S2a): the arrived-only sender pool is geometrically
-                # separated from the receivers that need it -- senders
-                # cluster at the shape, receivers-in-need are mid-arena, and
-                # 7u IR cannot bridge it, so widening the receiver gate
-                # (0.85 -> 0.70/0.60) changed nothing. Content stays the
-                # honest readout (x_m, y_m, conf_pos*r); the receiver's
-                # sigma is derived from the sender's own confidence, so a
-                # mid-conf sender carries proportionally wide sigma -- soft
-                # evidence, not a claim. Takes precedence over
-                # beacon_arrived_only when set.
-                anchored = worker.belief_ever_anchored.get(a, {}).get(l, False)
-                if (not anchored) or float(prop_b[idx][PROP_CONF_POS]) < min_conf:
-                    actions[idx][0] = 0.0
-                    actions[idx][1] = 0.0
-                    actions[idx][2] = 0.0
-                else:
-                    actions[idx][0] = float(prop_b[idx][8])
-                    actions[idx][1] = float(prop_b[idx][9])
-                    actions[idx][2] = float(prop_b[idx][12] * prop_b[idx][13])
-            elif getattr(cfg, "beacon_arrived_only", False) and not stopped:
-                actions[idx][0] = 0.0
-                actions[idx][1] = 0.0
-                actions[idx][2] = 0.0
-            else:
-                actions[idx][0] = float(prop_b[idx][8])
-                actions[idx][1] = float(prop_b[idx][9])
-                actions[idx][2] = float(prop_b[idx][12] * prop_b[idx][13])
+            _write_honest_beacon(actions[idx], prop_b[idx], worker, cfg, a, l, stopped)
         if split_obs_actor and getattr(cfg, "evidence_comms", False):
             # The evidence channel's writer floor (evidence.py's design):
             # slots 3-5 carry this robot's last DIRECT sighting -- a raw
@@ -1047,18 +1051,28 @@ def act(buffer, policy, worker, decision_steps, cfg, rng, deterministic = False,
                 # has, and it can only reduce what is said.
                 actions[idx][0:9] = 0.0
         if getattr(cfg, "recv_gate", False):
-            # The learned receiver's trust output: the robot's OWN message
-            # slot 3, post-squash in [-1,1], mapped to a gate g in [0,1]
-            # that next tick scales this robot's fused-ring sigma by 1/g
-            # (observation.py -> belief.add_peer_range). Slot 3 is free
-            # real estate -- the honest beacon writes 0-2 and the
-            # supervision prior targets 0-2 only, so the policy's slot-3
-            # sample is exclusively the receiver's trust signal. Stored
-            # per-robot between decisions; reset with the other per-robot
-            # caches in trainer._reset_arena.
+            # Also store slot 3's g in [0,1] on worker.recv_gate (used by the
+            # legacy belief_update path; peer_ring_fuse now applies it on the
+            # same tick via observation.apply_pending_peer_fuse above).
             if not hasattr(worker, "recv_gate"):
                 worker.recv_gate = {}
             worker.recv_gate.setdefault(a, {})[l] = float(0.5 * (actions[idx][3] + 1.0))
+        if (split_obs_actor and getattr(cfg, "belief_comms", False)
+                and not getattr(cfg, "belief_comms_learned", False)
+                and not getattr(cfg, "evidence_comms", False)
+                and not getattr(cfg, "hop_comms", False)
+                and (getattr(cfg, "recv_gate", False) or getattr(cfg, "learned_veto", False))):
+            # The gates are the robot's own decisions, not message content: on the
+            # wire slots 3-8 stay zero, as in every tape the receivers' trunk was
+            # fitted on. PPO scores `action`, which this does not touch.
+            st = observation.gate_stats(worker)
+            usable = float(prop_b[idx][12] * prop_b[idx][13]) >= belief.PEER_CONF_MIN
+            spoke = float(actions[idx][2]) >= belief.PEER_CONF_MIN
+            st["beacons"] += int(usable)
+            st["beacons_vetoed"] += int(usable and not spoke)
+            if spoke:
+                worker.__dict__.setdefault("talk_recency", {}).setdefault(a, {})[l] = int(worker.step_count.get(a, 0))
+            actions[idx][3:MESSAGE_SIZE] = 0.0
         if split_obs_actor and claim_broadcast and not getattr(cfg, "evidence_comms", False):
             # claim_broadcast's slots 3-7 are retired under evidence_comms
             # (the disclosure owns 3-5); the writer stays for the legacy mode.
@@ -1167,6 +1181,12 @@ def act(buffer, policy, worker, decision_steps, cfg, rng, deterministic = False,
                                     bc_target=bc_t)
 
     # ── diagnostics, then hand the actions back to the worker ─────────────
+    if getattr(cfg, "recv_gate", False) or getattr(cfg, "learned_veto", False):
+        now = int(worker.step_count.get(int(arena_ids[0]), 0))
+        if now % 1000 == 0 and now and worker.__dict__.get("_gate_stats_last") != now:
+            worker._gate_stats_last = now
+            print("GATE_STATS tick=%d %s" % (now, " ".join("%s=%d" % kv for kv in observation.gate_stats(worker).items())),
+                  flush = True)
     if probe and probe_log is not None:
         mot = action[:, MESSAGE_SIZE:].detach().cpu().numpy()
         probe_log.append((node_b.detach().cpu().numpy(), mot))

@@ -375,6 +375,11 @@ class Config:
     # receiver) via head_msg's slot-3 bias, so training starts at today's
     # behavior and learns whether to close it. Default off.
     recv_gate: bool = False
+    # True (default): slot 3 is an accept/reject decision for peer_ring_fuse --
+    # below 0 the tick's claim is ignored (cloud untouched, not marked fused, so
+    # listen-once keeps the sender's turn), otherwise it is fused exactly as
+    # without the gate. False: the soft sigma/g trust of rl_09 / rl_11.
+    recv_gate_hard: bool = True
     # Innovation gate for add_peer_range: a peer ring is fused only if at
     # least this fraction of the receiver's particles lie within 2*sigma of
     # the ring. A ring inconsistent with the whole cloud is either a liar's
@@ -580,6 +585,10 @@ class Config:
     actor_lr: float = 3e-4
     critic_lr: float = 1e-3
     ppo_epochs: int = 4
+    # Comma-separated action indices to score in PPO (e.g. "3" for recv_gate,
+    # "3,6" for recv_gate + learned_veto). "" (default) scores all action dims.
+    # Pair with KILOBOT_FREEZE_REST=1 to also zero inactive head_msg rows.
+    ppo_active_slots: str = ""
     minibatch: int = 1024
     max_grad_norm: float = 0.5
     log_std_init: float = -0.5
@@ -1147,6 +1156,30 @@ class Config:
     # [2.5, 5.0)u or corner seed in [3.0, 4.5)u (the contact-twist band), use this
     # heading noise scale (rad/step) on that tick instead of the flat floor.
     filter_wall_twist_noise: float = 0.0
+    # Rule-based talk/listen gates for honest beacons (default off, phase 185
+    # pre-RL sweep). All three keep the beacon payload honest and leave the
+    # default path bit-identical.
+    #   beacon_require_bias_kf: sender broadcasts only after >= 1 applied bias_kf update.
+    #   peer_listen_uncalibrated_only: receiver fuses only while it has 0 applied bias_kf updates.
+    #   peer_listen_min_fix_path_u: when > 0, receiver fuses only when its peak_fix
+    #     path since the last heading correction is >= this value (raw units).
+    beacon_require_bias_kf: bool = False
+    peer_listen_uncalibrated_only: bool = False
+    peer_listen_min_fix_path_u: float = 0.0
+    # Local bounded per-sender recency memory (phase 186, default off):
+    # each robot keeps an LRU table of up to peer_recency_capacity recent robot
+    # senders mapping sender_id -> (last_heard_tick, last_fused_tick). Strictly
+    # local (never transmitted over IR). Appends 4 features to prop_b:
+    #   [heard_before, dt_last_heard, fused_before, dt_last_fused]
+    # stripped before up1 / oracle_form_motor so D3's trunk, motor, stop, and
+    # servo are untouched; ONLY head_msg reads them.
+    peer_recency_gate: bool = False
+    peer_recency_capacity: int = 16
+    peer_recency_scale_ticks: float = 1000.0  # at dt_fixed=0.02s -> 20s full scale
+    # The talk gate's own memory (local, never transmitted, head_msg only): appends
+    # [spoke_before, dt_last_spoke] after the peer-recency columns, where "spoke" =
+    # broadcast a claim receivers can use (conf >= PEER_CONF_MIN).
+    talk_recency_gate: bool = False
     # Teacher-guided RL (phase 179). A frozen teacher actor
     # labels the student's OWN decisions during collection: each worker loads it
     # once, rolls the teacher's GRU along every robot's decision stream (its own

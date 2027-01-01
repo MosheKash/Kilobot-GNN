@@ -16,6 +16,23 @@ from kilobot_gnn import MESSAGE_SIZE, MOTOR_SIZE, actor_forward_batch, recurrent
 ACTION_SIZE = MESSAGE_SIZE + MOTOR_SIZE
 
 
+def parse_active_slots(spec):
+    """Parse a comma-separated list of action indices into a sorted unique tuple."""
+    if not spec:
+        return ()
+    if isinstance(spec, (list, tuple)):
+        raw = [int(x) for x in spec]
+    else:
+        raw = [int(tok.strip()) for tok in str(spec).split(",") if tok.strip()]
+    if not raw:
+        return ()
+    out = tuple(sorted(set(raw)))
+    for s in out:
+        if s < 0 or s >= ACTION_SIZE:
+            raise ValueError("active slot %d out of range [0, %d)" % (s, ACTION_SIZE))
+    return out
+
+
 def squash_action(u):
     # Map an unbounded pre-squash sample u into the action range with tanh: message
     # dims into [-1,1], motor dims into [0,1]. The executed action is always in range,
@@ -170,6 +187,23 @@ class GaussianPolicy(nn.Module):
         lp_motor = (lp[:, MESSAGE_SIZE:] - corr[:, MESSAGE_SIZE:]).sum(dim = 1) - MOTOR_SIZE * math.log(0.5)
         entropy = dist.entropy().sum(dim = 1)
         return lp_msg, lp_motor, entropy, mean
+
+    def evaluate_batch_split_slots(self, tc_b, prop_b, h_prev, action_b, slots):
+        """Log-probability and entropy restricted to a subset of action dims.
+
+        Matches evaluate_batch_split's per-dimension squashed Gaussian density
+        exactly when slots == range(ACTION_SIZE), while excluding frozen/unused
+        dimensions from PPO's ratio, clipping, and entropy bonus.
+        """
+        idx = torch.as_tensor(list(slots), dtype=torch.long, device=action_b.device)
+        mean, _ = split_forward_batch(self.actor, tc_b, prop_b, h_prev)
+        dist = torch.distributions.Normal(mean[:, idx], self._std()[idx])
+        u = action_b[:, idx]
+        corr = 2.0 * (math.log(2.0) - u - F.softplus(-2.0 * u))
+        n_motor = int((idx >= MESSAGE_SIZE).sum().item())
+        log_prob = (dist.log_prob(u) - corr).sum(dim=1) - n_motor * math.log(0.5)
+        entropy = dist.entropy().sum(dim=1)
+        return log_prob, entropy, mean
 
     def evaluate_batch_split(self, tc_b, prop_b, h_prev, action_b):
         mean, _ = split_forward_batch(self.actor, tc_b, prop_b, h_prev)

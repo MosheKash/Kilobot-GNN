@@ -306,6 +306,20 @@ FIX_PATH_SIZE = 1
 # offset and the path angle off the wall (observation.PEAK_OBS_COLS), appended
 # after fix_path (owner-approved 2026-10-25, AGENT1).
 PEAK_OBS_SIZE = 2
+# config.py's peer_recency_gate: local bounded LRU per-sender recency table
+# [heard_before, dt_last_heard, fused_before, dt_last_fused], appended last and
+# stripped before up1/motor/servo so ONLY head_msg sees it.
+PEER_RECENCY_SIZE = 4
+# config.py's talk_recency_gate: [spoke_before, dt_last_spoke], after the peer columns.
+TALK_RECENCY_SIZE = 2
+
+
+def gate_memory_size(actor):
+    """Trailing prop columns that only head_msg reads."""
+    return (PEER_RECENCY_SIZE if getattr(actor, "peer_recency_gate", False) else 0) + \
+        (TALK_RECENCY_SIZE if getattr(actor, "talk_recency_gate", False) else 0)
+
+
 # config.py's peak_servo -- the clone's oracle-form wall slot only:
 # renewal_oracle's tangent-mode offset servo, with its config defaults
 # (renewal_tangent_offset_set, renewal_conv_len, renewal_alpha_cmd_max,
@@ -448,7 +462,8 @@ class SplitObservationActor(nn.Module):
                  use_wall_head = False, use_steer_feature = False, use_oracle_head = False,
                  oracle_residual = 0.05, oracle_residual_turn = 0.0,
                  msg_head_prop_input = False, homing_proprio = False, oracle_form = "simple",
-                 fix_path_proprio = False, peak_obs_proprio = False, peak_servo = False):
+                 fix_path_proprio = False, peak_obs_proprio = False, peak_servo = False,
+                 peer_recency_gate = False, talk_recency_gate = False):
         super().__init__()
         # Kept under the name `relu` because split_forward_batch, every
         # checkpoint's key layout, and the ablation tooling all already refer to
@@ -495,6 +510,8 @@ class SplitObservationActor(nn.Module):
         # so a pre-flag checkpoint's head_msg weights are noise by
         # construction -- the warm-start loader skips exactly those keys.
         self.msg_head_prop_input = bool(msg_head_prop_input)
+        self.peer_recency_gate = bool(peer_recency_gate)
+        self.talk_recency_gate = bool(talk_recency_gate)
         # Stored so checkpoint.architecture_meta can report the homing block
         # by attribute (the same source-of-truth pattern as
         # use_steer_feature/use_oracle_head) instead of inferring it from a
@@ -502,7 +519,8 @@ class SplitObservationActor(nn.Module):
         # first time another optional block appended to up1 (T2's homing +3
         # made every width-based inference in the meta wrong at once).
         self.homing_proprio = bool(homing_proprio)
-        msg_in = head_hidden + (up_in - SPLIT_TC_SIZE) if self.msg_head_prop_input else head_hidden
+        msg_in = (head_hidden + (up_in - SPLIT_TC_SIZE) if self.msg_head_prop_input else head_hidden) \
+            + gate_memory_size(self)
         self.head_msg = nn.Linear(msg_in, MESSAGE_SIZE)
         # +2 inputs when the steering feature is on: the wall-gated sine and
         # cosine of (tangent - heading), which IS the oracle's steering law in
@@ -779,6 +797,10 @@ def split_motor_from_head(actor, g, prop_b):
     is the wall head's own softmax rather than an argmax, so the gradient
     reaches it.
     """
+    if gate_memory_size(actor):
+        # Strip the gate-memory columns before oracle_form_motor reads
+        # prop_b[..., -2:] for peak_servo.
+        prop_b = prop_b[..., :-gate_memory_size(actor)]
     if getattr(actor, "use_oracle_head", False):
         return oracle_form_motor(actor, g, prop_b)
     if getattr(actor, "use_steer_feature", False) and getattr(actor, "head_wall", None) is not None:
@@ -794,11 +816,23 @@ def split_motor_from_head(actor, g, prop_b):
 
 
 def _net_prop(actor, prop_b):
-    """prop as the network sees it: peak_servo without peak_obs_proprio carries
-    the two peak columns for the wall formula only, so they are cut here."""
+    """prop as the network trunk sees it: strips trailing peer-recency columns
+    (head_msg only) and peak_servo-only columns (wall formula only)."""
+    if gate_memory_size(actor):
+        prop_b = prop_b[..., :-gate_memory_size(actor)]
     if getattr(actor, "peak_servo", False) and not getattr(actor, "peak_obs_proprio", False):
         return prop_b[..., :-PEAK_OBS_SIZE]
     return prop_b
+
+
+def _msg_in(actor, g, prop_b):
+    """Input vector for head_msg: g, optionally prop, optionally peer recency."""
+    parts = [g]
+    if getattr(actor, "msg_head_prop_input", False):
+        parts.append(_net_prop(actor, prop_b))
+    if gate_memory_size(actor):
+        parts.append(prop_b[..., -gate_memory_size(actor):])
+    return parts[0] if len(parts) == 1 else torch.cat(parts, dim = 1)
 
 
 def _split_trunk(actor, tc_b, prop_b, h_prev):
@@ -819,8 +853,7 @@ def split_forward_batch(actor, tc_b, prop_b, h_prev):
     # relative target bearing/distance inside prop_b replaces what the image
     # branch could have taught the actor about where to go.
     g, h_new = _split_trunk(actor, tc_b, prop_b, h_prev)
-    msg_in = torch.cat([g, _net_prop(actor, prop_b)], dim = 1) if getattr(actor, "msg_head_prop_input", False) else g
-    out_msg = actor.head_msg(msg_in)
+    out_msg = actor.head_msg(_msg_in(actor, g, prop_b))
     motor_pre = split_motor_from_head(actor, g, prop_b)
     actor._motor_preact = motor_pre.detach()
     # config.py's own use_arrived_head has the full rationale. Deliberately
@@ -849,8 +882,7 @@ def message_mean_headonly(actor, tc_b, prop_b, h_prev):
     """
     with torch.no_grad():
         g, _ = _split_trunk(actor, tc_b, prop_b, h_prev)
-    msg_in = torch.cat([g, _net_prop(actor, prop_b)], dim = 1) if getattr(actor, "msg_head_prop_input", False) else g
-    return actor.head_msg(msg_in)
+    return actor.head_msg(_msg_in(actor, g, prop_b))
 
 
 
@@ -989,7 +1021,9 @@ def build_actor(cfg):
                                      oracle_form = getattr(cfg, "oracle_head_form", "simple"),
                                      fix_path_proprio = getattr(cfg, "fix_path_proprio", False),
                                      peak_obs_proprio = getattr(cfg, "peak_obs_proprio", False),
-                                     peak_servo = getattr(cfg, "peak_servo", False))
+                                     peak_servo = getattr(cfg, "peak_servo", False),
+                                     peer_recency_gate = getattr(cfg, "peer_recency_gate", False),
+                                     talk_recency_gate = getattr(cfg, "talk_recency_gate", False))
     extra = len(priv_cols(cfg.actor_priv_mode))
     if actor_type == "gru":
         return RecurrentActor(extra = extra, hidden = cfg.gru_hidden)

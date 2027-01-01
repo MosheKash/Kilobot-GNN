@@ -49,12 +49,15 @@ def load_teacher(path, device = "cpu"):
         use_oracle_head = bool(meta.get("use_oracle_head", False)),
         oracle_residual = float(meta.get("oracle_residual", 0.05)),
         oracle_residual_turn = float(meta.get("oracle_residual_turn", 0.0)),
-        msg_head_prop_input = int(state["head_msg.weight"].shape[1]) > head_hidden,
+        msg_head_prop_input = bool(meta["msg_head_prop_input"]) if "msg_head_prop_input" in meta else (
+            int(state["head_msg.weight"].shape[1]) > head_hidden),
         homing_proprio = bool(meta.get("homing_proprio", False)),
         oracle_form = meta.get("oracle_head_form", "simple"),
         fix_path_proprio = bool(meta.get("fix_path_proprio", False)),
         peak_obs_proprio = bool(meta.get("peak_obs_proprio", False)),
-        peak_servo = bool(meta.get("peak_servo", False)))
+        peak_servo = bool(meta.get("peak_servo", False)),
+        peer_recency_gate = bool(meta.get("peer_recency_gate", False)),
+        talk_recency_gate = bool(meta.get("talk_recency_gate", False)))
     actor.load_state_dict(state)
     actor.to(device).eval()
     for p in actor.parameters():

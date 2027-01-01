@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 from kilobot_gnn import MESSAGE_SIZE, DB_ROW_SIZE, DB_CAPACITY
 from buffer import DecisionRow
+from policy import parse_active_slots
 
 
 _COLUMN_KEYS = (("z", "z"), ("seed", "seed"), ("tx", "transmission"), ("action", "action"),
@@ -167,6 +168,25 @@ def ppo_update(policy, critic, actor_opt, critic_opt, buffer, cfg, teacher_beta 
     if data is not None:
         data = {k: v.to(device) for k, v in data.items()}
 
+    active_slots = parse_active_slots(getattr(cfg, "ppo_active_slots", ""))
+    if data is not None and active_slots:
+        if getattr(cfg, "actor_type", None) != "gru_split_observation":
+            raise ValueError("ppo_active_slots is wired for actor_type='gru_split_observation' only")
+        if getattr(cfg, "split_advantage", False):
+            raise ValueError("ppo_active_slots cannot be combined with split_advantage")
+        if "stop" in data:
+            raise ValueError("ppo_active_slots cannot be combined with stop_sampled")
+        ols = []
+        with torch.no_grad():
+            for start in range(0, n_dec, cfg.minibatch):
+                sl = slice(start, start + cfg.minibatch)
+                lp_, _e, _m = policy.evaluate_batch_split_slots(
+                    data["tx"][sl], data["prop"][sl], data["prev_hidden"][sl],
+                    data["action"][sl], active_slots)
+                ols.append(lp_)
+        data["old_lp_slots"] = torch.cat(ols)
+        logs["active_slots"] = list(active_slots)
+
     if data is not None and getattr(cfg, "split_advantage", False):
         if getattr(cfg, "actor_type", None) != "gru_split_observation":
             raise ValueError("split_advantage is wired for actor_type='gru_split_observation' only")
@@ -236,7 +256,8 @@ def ppo_update(policy, critic, actor_opt, critic_opt, buffer, cfg, teacher_beta 
         for start in range(0, n_dec, cfg.minibatch):
             chunk = perm[start:start + cfg.minibatch]
             actor_loss, entropy, kl, clipped = _actor_loss(policy, data, advantages, chunk, cfg,
-                                                           teacher_beta = teacher_beta, tlog = tlog)
+                                                           teacher_beta = teacher_beta, tlog = tlog,
+                                                           active_slots = active_slots)
 
             actor_opt.zero_grad()
             if ppo_actor:
@@ -292,6 +313,8 @@ def ppo_update(policy, critic, actor_opt, critic_opt, buffer, cfg, teacher_beta 
         std_eff = policy._std()
         logs["std_msg"] = float(std_eff[:MESSAGE_SIZE].mean())
         logs["std_motor_eff"] = float(std_eff[MESSAGE_SIZE:].mean())
+        if active_slots:
+            logs["std_active"] = float(std_eff[list(active_slots)].mean())
 
     # Parameter drift over this iteration: how far the motor-producing params actually
     # moved under the gradient, vs the message params of the same layer. A healthy motor
@@ -438,7 +461,8 @@ def _split_surrogate(policy, data, advantages, chunk, cfg):
     return -(s_msg + s_mot).mean(), entropy, mean, log_ratio, h_prev
 
 
-def _actor_loss(policy, data, advantages, chunk, cfg, teacher_beta = 0.0, tlog = None):
+def _actor_loss(policy, data, advantages, chunk, cfg, teacher_beta = 0.0, tlog = None,
+                active_slots = ()):
     z = data["z"][chunk]
     seed = data["seed"][chunk]
     tx = data["tx"][chunk]
@@ -451,6 +475,11 @@ def _actor_loss(policy, data, advantages, chunk, cfg, teacher_beta = 0.0, tlog =
     if split:
         surrogate, entropy, mean, log_ratio, h_prev = _split_surrogate(policy, data, advantages, chunk, cfg)
         ratio = log_ratio.exp()
+    elif "old_lp_slots" in data:
+        h_prev = data["prev_hidden"][chunk]
+        prop = data["prop"][chunk]
+        log_prob, entropy, mean = policy.evaluate_batch_split_slots(tx, prop, h_prev, action, active_slots)
+        old_lp = data["old_lp_slots"][chunk]
     elif getattr(cfg, "actor_type", None) == "gru_split_observation":
         h_prev = data["prev_hidden"][chunk]
         prop = data["prop"][chunk]

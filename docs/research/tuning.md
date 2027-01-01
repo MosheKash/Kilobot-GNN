@@ -13496,3 +13496,284 @@ matched silent (`KF + twist`) and **+0.0148 [+0.0005, +0.0291] (21/30)** vs best
   particular, with D3's motor/stop heads frozen on top of the wheel-bias Kalman filter + twist guard, avoiding the
   discredited tick-local log-lik credit). Recommended cheap pre-RL check: gate honest broadcasts on having ≥ 1 `bias_kf`
   update (since the ~14% uncalibrated robots are wrong ~78% vs ~43% calibrated) and sweep simple listen-when-unsure rules.
+
+## 2026-12-29/30 (phase 185): RL talk/listen gate wiring, pre-RL rule sweep (`ev_13_gate_sweep/`), active-slot PPO, local LRU recency map, and two 2×2 RL grids (`rl_09_gate_grid/`, `rl_11_recency_grid/`)
+
+**Bottom line.** All RL talk/listen gating infrastructure is now wired (default off, uncommitted in `project/python/`),
+including fixes for three silent bugs (`_peer_once` / `_peer_hold` not cleared on arena reset, `recv_gate` ignored by
+active `peer_ring_fuse` and lagging by 1 decision, and `learned_veto` blocked/silently disabled outside `evidence_comms`).
+Three experiments ran on top of phase 184's `filter_bias_kf` + `filter_wall_twist_noise=0.008`:
+1. **`ev_13_gate_sweep/` (rule screen, `r1–3` CPU):** gating on `fix_path >= 100u` was the strongest heuristic (`0.4986`
+   vs `0.4831`, `+0.0156`, 2/3, `medErr 4.88u`); `skip_confident(0.85)` (`−0.0331`, 0/3) and `uncal`-only listening
+   (`−0.0339`, 0/3) hurt cleanly; `credit_probe` confirmed `Δ log-lik` still spikes `+0.35` to `+0.54` on `conf0 >= 0.99`
+   clouds even when `dErr ≈ −0.05u` and `dP5 ≈ 0`.
+2. **`rl_09_gate_grid/` (2×2 RL grid with hardcoded `peer_once_ticks=-1`, `r1–5` CPU):** `RL talk_only` (slot `6`,
+   `global_shaping=5.0`) reached **`0.4801`** (`+0.0133` vs `r1–5` baseline `0.4668`, 3/5, `stopped 0.8625` vs `0.8388`,
+   `medErr 5.22u`); `listen_only` (`0.4616`, `−0.0052`) and `both` (`0.4633`, `−0.0035`) tied baseline. All three arms
+   barely moved off their `+1.50` open-gate init (`lr=3e-4`, 30 iters).
+3. **`rl_11_recency_grid/` (2×2 RL grid with local 16-sender LRU recency map + same-tick `recv_gate`, `peer_once_ticks=0`, `r1–5` CPU):**
+   turning off hardcoded listen-once dropped the starting point to `~0.306`; `listen_only` climbed to `0.3353` (`+0.029`
+   vs repeat, **`−0.1315`** vs hardcoded listen-once, 0/5), `both` to `0.3285` (`−0.1383`, 0/5), `talk_only` to `0.3152`
+   (`−0.1516`, 0/5). **Key diagnostic:** slot `6` (`global_shaping=5.0`) learned strong *negative* recency weights
+   (`[-0.20, -0.19, -0.14, -0.17]` / `[-0.27, -0.38, -0.17, -0.29]`), whereas slot `3` (own reward only) learned
+   *positive* ones (`[+0.12, +0.13, +0.14, +0.001]`).
+
+### Code state & fixes (all default-off; not yet committed when written, 2026-12-30)
+
+`origin/main` is at `e768cd958c` (phase 184, pushed 2026-12-29). Local uncommitted changes:
+- **Arena-reset leak fix (`trainer.py`):** clears `bias_kf_updates[k]`, tuple-keyed `_peer_once` / `_peer_hold` entries
+  for arena `k`, `peer_recency[k]`, and `_pending_peer_fuse`.
+- **Active-path `recv_gate` + zero staleness (`belief.py`, `observation.py`, `actor_io.py`):** wired `peer_trust` into
+  `belief.peer_ring_fuse` (matching `add_peer_range`'s `sig / g` scaling, clamped `[0.05, 0.5]`); extracted
+  `_apply_peer_ring_fuse` and deferred fusion when `cfg.recv_gate` is on so `actor_io.act` calls
+  `observation.apply_pending_peer_fuse` with **this tick's** slot-3 gate (no 1-decision lag).
+- **Plain `belief_comms` talk veto (`actor_io.py`, `launch.py`, `tools/eval_closed_loop.py`):** extracted
+  `_write_honest_beacon`, enabled slot-6 `learned_veto` to silence honest beacon slots `0–2` without touching slot `3`,
+  and relaxed the old `evidence_comms`-only guards in `launch.py` and `eval_closed_loop.py` (which previously raised or
+  silently cleared `cfg.learned_veto`).
+- **Rule-based sweep switches (`config.py`, `launch.py`, `observation.py`, `actor_io.py`):** `beacon_require_bias_kf`,
+  `peer_listen_uncalibrated_only`, `peer_listen_min_fix_path_u` (plus `bias_kf_updates` tracking, `bias_kf_has_update`,
+  `bias_kf_features`).
+- **Active-slot PPO masking & per-row `head_msg` freeze (`config.py`, `policy.py`, `ppo.py`, `launch.py`):**
+  `ppo_active_slots` / `KILOBOT_PPO_ACTIVE_SLOTS` restricts PPO's log-prob, ratio, clipping, and entropy to only the
+  active gate slot(s) (e.g. `"3"` or `"3,6"`). Under `KILOBOT_FREEZE_REST=1`, backward hooks zero all inactive rows of
+  `head_msg.weight`/`bias`, keeping payload rows `0–2`, trunk, motor, stop, and `log_std` bit-identical (`0` non-`head_msg`
+  tensors changed verified on every smoke & grid run). Also added `KILOBOT_RECV_GATE_INIT` (default `2.0`).
+- **Local bounded LRU sender recency map (`config.py`, `kilobot_gnn.py`, `observation.py`, `checkpoint.py`, `launch.py`, `teacher.py`, `tools/eval_closed_loop.py`):**
+  `peer_recency_gate` (default `False`), `peer_recency_capacity` (`16`), `peer_recency_scale_ticks` (`1000.0`, = 20s at
+  `dt_fixed=0.02s`). Strictly local `OrderedDict` per robot mapping `sender_id -> (last_heard_tick, last_fused_tick)`;
+  non-robot events return zeros and do not touch the table. Appends 4 features `[heard_before, dt_last_heard, fused_before,
+  dt_last_fused]` to `prop_b`, **stripped before `up1` AND before `split_motor_from_head` / `oracle_form_motor`** (which
+  indexes `prop_b[..., -2:]` for `peak_servo`), so **only `head_msg` widens by `+4` columns** (`(9, 71)` vs D3's `(9, 40)`,
+  `up1_in_features = 45` unchanged). Saved in `architecture_meta` and round-trip verified.
+- **Tests:** `tests/test_gate_wiring.py`, `tests/test_active_slots.py`, `tests/test_peer_recency.py`. Full suite passed
+  **503/503** after adding `peer_recency_gate`; the subsequent same-tick `recv_gate` patch passed **38/38** targeted
+  tests (`test_peer_recency`, `test_gate_wiring`, `test_recv_gate`, `test_active_slots`, `test_peer_once`, `test_bias_kf`,
+  `test_credit_probe`) plus a passing 2-iter RL smoke test (`rl_10_recency_smoke/runs/smoke_recency_sync`). Re-run the full
+  suite before committing.
+
+### Experiment summaries
+
+**1. `ev_13_gate_sweep/` (Stage A, `r1–3` CPU, 4 arenas, 8000 ticks, paired vs `ev_12_bias_kf`; parity `probe_once_kftw_r1` bit-identical to `ev_12` `d3h_once_kftw_r1`):**
+
+| arm | n | `5u` | `10u` | `20u` | `stopped` | `medErr` | Δ`5u` vs once | wins |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ev12 d3_kf` (silent + KF) | 3 | 0.4572 | — | — | — | — | −0.0259 | 0/3 |
+| `ev12 d3_kftw` (silent + KF + twist) | 3 | 0.4689 | — | — | — | — | −0.0142 | 0/3 |
+| `probe_once_kftw` (baseline) | 3 | 0.4831 | 0.7027 | 0.7958 | 0.8493 | 5.11u | +0.0000 | — |
+| `cal` (`beacon_require_bias_kf=1`) | 3 | 0.4869 | 0.6705 | 0.7701 | 0.8169 | 5.17u | +0.0039 | 2/3 |
+| `skip085` (`conf < 0.85`) | 3 | 0.4500 | 0.6768 | 0.7884 | 0.8298 | 5.62u | **−0.0331** | 0/3 |
+| `uncal` (`peer_listen_uncalibrated_only=1`) | 3 | 0.4492 | 0.6313 | 0.7580 | 0.8297 | 5.68u | **−0.0339** | 0/3 |
+| **`fp100` (`peer_listen_min_fix_path_u=100`)** | 3 | **0.4986** | 0.7021 | **0.8036** | **0.8540** | **4.88u** | **+0.0156** | 2/3 |
+
+- `cal` credit probe (`r1–3`, moving): fusions/bot `2.19–2.44 → 1.60–1.76`, med claim err `3.68–4.02u → 3.23–3.73u`
+  (`p90` `8.26–9.63u → 6.34–8.33u`), mean `dErr` `−3.93…−4.62u → −4.86…−5.25u` (`68.5–74.9%` improved), but lower
+  `stopped` (`0.8493 → 0.8169`).
+- `probe_once_kftw` (`r1–2`, moving): `own conf0 [0, 0.4)` `dErr = −29.9u / −25.7u` (`89–90%` improved);
+  `own conf0 >= 0.99` `dErr ≈ −0.05u`, `dP5 ≈ 0`, yet `dLL` still spikes `+0.35` to `+0.54`.
+
+**2. `rl_09_gate_grid/` (2×2 RL grid, `peer_once_ticks=-1`, `2w × 9a × 1024`, 30 iters, `lr=3e-4`, init `+1.50`, `msg_log_std=-0.3`, `KILOBOT_SPLIT_PROP_TIME_SCALE=0.058`, `INFO_REWARD=0`; eval `r1–5` CPU):**
+
+| arm | n | `5u` | `stopped` | `medErr` | Δ`5u` vs `once` (`r1–5`) | wins | final bias / `wnorm` |
+|---|---:|---:|---:|---:|---:|---:|---|
+| No RL silent (`d3_kf`) | 5 | 0.4635 | 0.8437 | 5.42u | −0.0033 | 1/5 | — |
+| No RL silent (`d3_kftw`) | 5 | 0.4618 | 0.8075 | 5.59u | −0.0050 | 1/5 | — |
+| No RL baseline (`d3h_once_kftw`) | 5 | 0.4668 | 0.8388 | 5.39u | +0.0000 | — | — |
+| `listen_only` (slot `3`, `global_shaping=0`) | 5 | 0.4616 | 0.8354 | 5.53u | −0.0052 | 2/5 | `b[3]=+1.573` / `0.263` |
+| **`talk_only` (slot `6`, `global_shaping=5`)** | 5 | **0.4801** | **0.8625** | **5.22u** | **+0.0133** | 3/5 | `b[6]=+1.553` / `0.208` |
+| `both` (slots `3,6`, `global_shaping=5`) | 5 | 0.4633 | 0.8385 | 5.43u | −0.0035 | 3/5 | `b[3]=+1.556, b[6]=+1.557` / `0.217, 0.200` |
+
+- `talk_only` per-rep deltas vs `d3h_once_kftw`: `[-0.032, +0.015, -0.014, +0.049, +0.049]` (`n=5`, preliminary).
+  Also `talk_only` differed from baseline on all 5 seeds (veto fired selectively despite `b[6]=+1.553`).
+
+**3. `rl_11_recency_grid/` (2×2 RL grid, `peer_recency_gate=1`, same-tick `recv_gate`, `peer_once_ticks=0`, `lr=1e-3`, `RECV_GATE_INIT=0.0`, `VETO_INIT=0.5`, 30 iters; eval `r1–5` CPU, curves in `rl_11_recency_grid/curves.html`):**
+
+| arm | n | `5u` | `10u` | `20u` | `stop` | `medErr` | Δ`5u` vs `once` | wins |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| No RL repeat (`d3h_kftw`, `once=0`) | 3 | 0.3063 | 0.5935 | 0.7843 | 0.8615 | 8.09u | −0.1768 | 0/3 |
+| `RL11 listen_only` (slot `3`, `gs=0`) | 5 | 0.3353 | 0.6360 | 0.7864 | 0.8483 | 7.29u | −0.1315 | 0/5 |
+| `RL11 talk_only` (slot `6`, `gs=5`) | 5 | 0.3152 | 0.6207 | 0.7750 | 0.8472 | 7.60u | −0.1516 | 0/5 |
+| `RL11 both` (slots `3,6`, `gs=5`) | 5 | 0.3285 | 0.6256 | 0.7853 | 0.8521 | 7.36u | −0.1383 | 0/5 |
+
+- Final `head_msg` (`(9, 71)`, payload rows `0–2` untouched `[1.3, 1.3, 2.0]`):
+  - `listen_only` slot `3`: `bias=-0.0205 (g=0.490)`, `wnorm=0.4250`, `recency=[+0.1206, +0.1292, +0.1445, +0.0011]`, `fix_path=-0.0896`
+  - `talk_only` slot `6`: `bias=+0.5476 (g=0.749)`, `wnorm=0.5021`, `recency=[-0.2000, -0.1931, -0.1372, -0.1687]`, `fix_path=+0.0618`
+  - `both` slot `3`: `bias=+0.0031 (g=0.502)`, `wnorm=0.3105`, `recency=[+0.0683, +0.1061, +0.0440, +0.0124]`, `fix_path=-0.0197`
+  - `both` slot `6`: `bias=+0.6448 (g=0.784)`, `wnorm=0.7051`, `recency=[-0.2671, -0.3789, -0.1659, -0.2866]`, `fix_path=-0.0034`
+- Gradients stayed live (`msg_g ≈ 0.5–2.0`) and PPO KL stayed very small (`0.0024–0.0044`), so optimization is not saturated;
+  however, starting from `peer_once_ticks=0` (`30.6%`) leaves too big a hole for 30 short-step PPO iterations. Notice
+  `ep1` peaks higher than `ep2–4` in both `rl_09` and `rl_11` (episode-batch effect; compare `ep2 → ep3 → ep4`, where
+  `RL11 talk_only` climbs `0.183 → 0.201 → 0.220` and `RL09 talk_only` climbs `0.244 → 0.241 → 0.312`).
+
+### Gotchas & recommended next steps for future agents
+
+- **Gotchas:**
+  - Always set `KILOBOT_SPLIT_PROP_TIME_SCALE=0.058` in RL runs (trainer default is `0.02`, eval harness is `0.058`).
+  - Do **not** use `INFO_REWARD` / `Δ log-lik` (still over-rewards collapsed `conf >= 0.99` clouds even under `KF + twist + once`).
+  - When adding any trailing columns to `prop_b`, strip them in both `_net_prop` and `split_motor_from_head` (`oracle_form_motor` reads `prop_b[..., -2:]` for `peak_servo`).
+  - `n=3` (`ev_13`) and `n=5` (`rl_09`, `rl_11`) are screening sizes; confirm any winning arm on `r1–10` (or `r1–30`) paired against `ev_12_bias_kf/evals/d3h_once_kftw_r*.json`.
+- **Saved owner roadmap (one change at a time):**
+  1. Expand `ev_13` `fp100` (and `cal + fp100`) and/or `rl_09` `talk_only` to `r1–10` (and log slot-6 veto rate) to verify whether either `+0.0156` / `+0.0133` holds statistically.
+  2. Next RL attempt aimed at beating `0.4846`: keep `peer_once_ticks=-1` as the floor (or initialize `bias[3]` low) **with** `peer_recency_gate=1` (local 16-sender LRU table, already built), turn `global_shaping=5.0` **on for all trained arms** (since own-reward-only pushed slot 3's recency weights the wrong way), and increase step size / training length so KL moves past `0.0025–0.0045`.
+  3. **Then** (owner's step 2): send sender's **`fix_path`** (1 float) and **`bias_kf` calibration state** (1 float: calibrated flag / uncertainty) in the IR message alongside `(x, y, conf)`. Keep `time_since_last_heard(n)` strictly local (never transmitted).
+
+### Corrections to phase 185 (2026-12-30, after a code review; these replace the matching claims above)
+
+- **"`talk_only` ... veto fired selectively" is wrong for r1.** An instrumented rerun, bit-identical to the recorded cell, silenced
+  0 of 787,015 beacons. The other seeds were not counted. `talk_only` vs listen-once is +0.0133 [−0.032, +0.059] (n=5), within noise.
+  Slot 6 was also on the wire and reached the receivers' frozen trunk through unfitted weights, which alone can change a run.
+- **"`listen_only` climbed +0.029" compared five replicates with three.** On the same r1–3 it is +0.024 [−0.064, +0.112] vs repeat.
+  Against the same gate untrained (r1–5) it is +0.026 [−0.041, +0.093]. No training gain is shown.
+- **Slot 6 did not learn to avoid repeats.** The summed recency terms are −0.36 for a first-time sender and −0.34 for one just heard and
+  fused (`talk_only`), and −0.67 vs −0.43 (`both`, which talks more after a repeat).
+- **Slot 3 vs slot 6 signs** cannot be put down to the reward alone: the gates differ too.
+- **The ep2 → ep4 rise is not learning.** In rl_09 every arm rises in the last episode; rl_11 `listen_only` falls (0.166 → 0.144 → 0.134).
+- **The listen gate could not reject.** It widened the ring before the agreement check, so low trust accepted claims that full trust
+  rejects, and trust 0 still used up a sender's one listen. rl_09 / rl_11 therefore do not test whether RL can learn when to listen.
+- **The wheel-bias KF is correct** (phase 184 stands). Against true drift in r1, its estimate correlates 0.97–0.99 after two or more
+  fixes. After one fix, 8/49 and 14/53 robots were off by more than 1e-3 while the filter was confident; the cause is not known.
+- Fixes and the rerun: `data/experiments/rl_12_gate_fix_grid/`.
+
+### Phase 186 (2026-12-31): the talk/listen grid with working gates (`rl_12_gate_fix_grid/`)
+
+Same setup as rl_11 (frozen D3, gate rows only, global shaping 5) with the fixes above and an untrained-gate control. 40 iterations, one training seed.
+
+| arm (settled<5u, CPU r1–10) | trained | untrained gate | trained − untrained | vs listen-once (0.4906) | vs silent KF (0.4703) |
+|---|---|---|---|---|---|
+| `listen_once` | 0.4729 | 0.4782 | −0.0053 [−0.031, +0.020] | −0.0177 [−0.047, +0.012] | +0.0025 [−0.018, +0.023] |
+| `talk_once` | 0.4832 | 0.4829 | +0.0003 [−0.029, +0.030] | −0.0074 [−0.034, +0.019] | +0.0129 [−0.015, +0.040] |
+| `both_once` | 0.4849 | 0.4782 | +0.0067 [−0.016, +0.030] | −0.0057 [−0.032, +0.021] | +0.0145 [−0.011, +0.040] |
+| `listen_repeat` | 0.3838 | 0.3578 | **+0.0260 [+0.006, +0.046], 8/10** | **−0.1069 [−0.158, −0.056], 1/10** | **−0.0866 [−0.116, −0.057], 0/10** |
+
+- **No gain on top of listen-once** from any gate. These are nulls at about ±0.03, not proof of zero effect.
+- **`listen_repeat` improved a little** (10u +0.041 [+0.017, +0.065], 20u +0.021 [+0.007, +0.035]) by rejecting 7% of 3.1M claims. It closes
+  about a fifth of the gap to listen-once. One training seed; p ≈ 0.016 at 5u, about 0.065 after correcting for four arms.
+  It did not rediscover listen-once: its gate leans lower for just-used senders (+0.57 vs +0.82) but stays open for both.
+  Whether it picks bad claims or just thins repeats is not tested.
+- **How often the gates acted (evaluation, no exploration noise):** `listen_once` rejected 16% of claims (2–38% by replicate);
+  `talk_once` vetoed 0.5% of usable beacons; `both_once` rejected and vetoed none. The 13–25% seen in training was mostly exploration noise.
+- **Counter caveat:** `beacons_vetoed` counts only beacons confident enough to be fused. In a 2000-tick rerun of `both_once` r2 the
+  gate also vetoed 2,725 of 148,439 low-confidence beacons. They are never fused but do reach D3's inputs, so its runs differ from the control.
+- **Untrained gate vs plain listen-once is not bit-identical** though no gate fires: the grid's checkpoints send exact zeros in slots 3–8 where D3
+  sends values near 1e-4, and the listen gate fuses later in the tick. The differences (−0.008, −0.013) are within noise.
+- **Sender memory:** 16 slots suffice; no evicted sender was heard again.
+
+### Phase 187 (2026-12-31): sender fields for a listen gate (`ev_14_claim_fields/`)
+
+D3 + listen-once + wheel-bias KF + twist guard, CPU r1–10. Test 1: privileged gate. Test 2: which candidate message fields predict bad claims (fit r1–5, scored r6–10).
+
+- **Checks:** 20/20 cells finished; all ten `log` cells are bit-identical to `ev_12` `d3h_once_kftw`, so logging changed nothing.
+- **Test 1 fails.** Rejecting every claim > 5u wrong: 0.4859 vs 0.4906, paired −0.0047 [−0.027, +0.018], 3/10 at 5u; −0.003 at 10u and 20u.
+  It rejected 83% of usable claims (repeats included) and fused 4,632 instead of 6,158.
+- **Test 2 passes for one field.** Used claims, bad = > 5u wrong (32% on r6–10): confidence alone AUC 0.550; + distance since the last
+  wall fix 0.644, gain +0.093 [+0.046, +0.136]. Below the bar: reading ticks +0.037, bias uncertainty +0.030, claims since fix +0.000, stopped −0.003.
+- **But it does not predict harm.** For "using the claim moved the receiver further from its true position" (33%), that distance has
+  AUC 0.503, and no field reaches +0.05 over confidence (best: reading ticks +0.041).
+- **Why test 1 fails, most likely:** wrong claims that survive the agreement check are mostly harmless. Median receiver error before → after:
+  claims 0–2u wrong 4.2 → 3.5u, 2–5u 4.4 → 3.9u, 5–10u 4.3 → 4.0u, 10–20u 4.1 → 4.1u, > 20u 8.5 → 13.6u (43 of 6,158 claims).
+- **Limit:** this bounds the "> 5u wrong" gate, not every gate. A ceiling that rejects only claims that would hurt the receiver was not run.
+- 200u would clip more than 5% of used claims for slot 3 (95th percentile 229u, 99th 372u).
+- By the rule set beforehand, the listen-gate line stops here: no message change, no hand rule, no RL.
+
+**Test 3, undo only claims that move the receiver further from its true position (privileged, r1–10):**
+
+- **Fails the rule set beforehand:** 0.5053 vs listen-once 0.4906, paired +0.0147 [−0.005, +0.034], 7/10 at 5u; 10u +0.006 [−0.013, +0.025];
+  20u −0.006 [−0.018, +0.006]. Not proof of zero: a gain up to about +0.03 at 5u is still possible.
+- The ceiling is optimistic. Of 2,050 sender–receiver pairs with an undone claim, 1,592 were fused on a later try, partly by lucky resampling.
+  It also needs the true position, and no message field predicted harm (test 2).
+- Fused claims took the median receiver error from 4.1u to 3.3u; undone ones would have taken it from 1.9u to 3.9u.
+- **Decision rule applied:** the listen-gate idea is closed. Harm was judged on position at the moment of fusing only.
+
+### Phase 188 (2026-12-31): where wrong stops get their error (`ev_15_error_breakdown/`)
+
+D3 + listen-once + wheel-bias KF + twist guard, CPU logging reruns, no policy change.
+
+1,989 robots, r1–10, cells bit-identical to `ev_12`. Right stop 49.1%, wrong stop 35.9%, never stopped 15.0%. Of the wrong stops, 59% miss by 5–10u.
+
+- **Heading is the main cause, and most of it is not random.** On fixed paths, removing all heading error after the last reading takes settled<5u
+  0.491 → 0.658 (57% of wrong stops become right). Removing the position error at the last reading alone gives 0.531; claims and leftover give no gain.
+- **Calibration separates right from wrong stops.** Share of stops / right share / rms heading drift on the last leg, by wheel-bias updates:
+  0: 12% / 0.25 / 7.9°; 1: 23% / 0.46 / 5.2°; 2–3: 30% / 0.63 / 3.2°; 4+: 36% / 0.72 / 1.9°. Per-tick wheel noise alone would give about 1.0°.
+  4+ minus 0–1 updates is positive in 10/10 replicates (+0.24 to +0.45). This is a correlation: robots with more updates also had more wall time.
+  Heading error at the last reading falls with updates too (median 2.3° → 0.5°).
+- **Half of the wrong stops (50%) had 0–1 updates.** If those stopped robots matched the 4+ group, settled<5u would be about 0.59 (assumes the link is causal).
+- **Last legs are straight but long:** median 120u from the last reading, while targets sit 44u from their nearest wall; robots leave from a far wall.
+  Scaling heading error to a leg from the nearest wall gives 0.622, but this is optimistic: in the data, stops with legs < 60u are not more often right.
+- 6% of wrong stops were calibrated (2+) and on a near-direct route from the nearest wall.
+- Bookkeeping on fixed paths, not closed-loop scores. The noise floor and leg scaling (`scripts/followup.py`, `followup.txt`) were added after seeing the first results.
+
+### Phase 189 (2026-12-31): calibrate before leaving the wall (`ev_16_calibrate_first/`)
+
+Tests phase 188's correlation. When D3 wants to leave a wall it is following with fewer than K wheel-bias updates, it is held on the wall (D3's own
+peak-servo formula plus an explicit corner turn), for at most 1000 (K=2) or 2000 (K=4) ticks. Wrapper only, no shared code changed. CPU, paired with
+`ev_12` `d3h_once_kftw`; rule off is bit-identical.
+
+- **hold2 is the best non-privileged setup so far:** settled<5u 0.482 → 0.528, +0.046 [+0.033, +0.060], 19/20 (r11–30); 10u +0.026; 20u −0.013.
+  It passed the pre-written verdict on r11–20 (+0.030) and repeated on r21–30 (+0.062).
+- **hold4 adds nothing over hold2:** 5u +0.035 [+0.017, +0.053], but 10u −0.037 and 20u −0.080.
+- **The cost is robots that never stop:** 0.154 → 0.189 (hold2) and 0.251 (hold4). Near the end ~40% of these are blocked and most are near a wall; cause not tested.
+- hold2 just misses the pre-written +0.05 bar for "room for RL".
+- Mechanics that failed first: only blocking the "navigate" state pins crossing robots against walls, and D3's wall state loses the wall at corners during a hold.
+
+### Phase 190 (2026-12-31): robots pinned in corners, and an escape (`ev_17_corner_escape/`)
+
+- **The trap.** 6% of listen-once robots (7% hold2, 11% hold4) end the run pinned at a wall, ~96% of them in a corner. Odometry counts wheel motion that does not
+  happen, the collapsed cloud (confidence 1.0) walks out of the arena, and the robot keeps driving outward. Corrects phase 189's guess that crowding was the cause.
+- **The escape** (wrapper only, robot's own filter): believed position > 3u outside with confidence >= 0.97 → cloud back to the wall and widened, pivot off, follow
+  the wall up to 400 ticks, resume.
+- **Result**, CPU r11–30, paired: hold2 0.528 → **0.583**, +0.055 [+0.040, +0.069], 20/20; 10u +0.063; 20u +0.054; never stopped 0.189 → 0.148; pinned 7.9% → 0.2%.
+  Against listen-once +0.101 [+0.083, +0.119], 20/20. Best non-privileged setup so far.
+- Not run: the escape without hold2. The trap probably affects earlier D3 numbers too (seen only in the listen-once logs so far).
+
+### Phase 191 (2026-12-31): escape alone, and twice the time (`ev_18_escape_alone_and_long/`)
+
+- **2x2, settled<5u, CPU r11–30:** listen-once 0.482, hold2 0.528, escape alone 0.531, both 0.583. Escape alone +0.049 [+0.032, +0.067]; hold2 given the escape
+  +0.052 [+0.033, +0.071]; interaction +0.005 [−0.017, +0.027]. The gains are about equal and additive.
+- **16000 ticks, r11–20:** listen-once 0.493 → 0.500 (levelled off by 12000); hold2 + escape 0.577 → 0.614, flattening (+0.010 over the last 4000). Gap at 16000
+  +0.114 [+0.089, +0.140], 10/10. Stopped 0.905 / 0.946, so not every robot finishes.
+- Late stops (after 8000) are right 13% (listen-once) and 40% (hold2 + escape) of the time. Unfinished hold2 + escape robots are mostly travelling but lost (belief error 23u).
+
+### Phase 192 (2026-12-31): error breakdown of the new setup (`ev_19_error_breakdown_new_setup/`)
+
+Phase 188's bookkeeping on the hold2 + escape logs (r11–30, 4,106 robots). No new simulation.
+
+- Right stop 0.584, wrong stop 0.267, never stopped 0.149. **92% of wrong stops now come from calibrated robots** (50% in phase 188).
+- **Heading is still the main cause:** on fixed paths, settled<5u 0.584 → 0.714 without heading error, 0.690 with wheel noise only. Removing the position error at the
+  last reading gives 0.611; undoing neighbours' claims gives 0.514, so claims help.
+- Calibrated robots: heading error 3.4° rms at the last reading, then 2.6° drift, against 1.0° for wheel noise alone.
+- **Last legs are long and now it shows:** median 119u, against 34u from the wall nearest the target. Legs < 100u stop right 12 points more often (19/20 replicates,
+  a correlation). Scaling the heading error to the short leg gives 0.700.
+
+### Handoff: state after phase 192 (2026-12-31)
+
+**Best non-privileged setup:** D3 + listen-once + wheel-bias KF + twist guard + calibrate-first (K = 2) + corner escape. settled<5u on CPU r11–30:
+
+| setup | settled<5u | phase |
+|---|---|---|
+| listen-once + KF + twist guard | 0.482 | 184 |
+| + calibrate-first | 0.528 | 189 |
+| + corner escape only | 0.531 | 191 |
+| **+ both** | **0.583** | 190 |
+
+These are r11–30 numbers. The same listen-once arm scores 0.491 on r1–10, so always pair on the same replicates.
+
+**How to run it.** `analysis/upstream/calibrate_first/run.sh ARM REP OUT_DIR` with ARM = off, hold2, hold4, escape or hold2_escape. The two rules are a wrapper
+(`hold.py`), not config switches, and are not in the trainer. Run from the working tree of 2026-12-31 it reproduces the saved cells for replicate 12
+(hold2_escape to 5000 ticks, off to 2500, escape to 4000).
+
+**Settled, do not redo without a new mechanism:**
+- Learned talk / listen gates: none beats listen-once (phase 186; one training seed per arm).
+- Listen gates from sender fields, and undoing only harmful claims: no gain (phase 187). The proposed new message format was never built.
+- Waiting for 4 updates instead of 2 (phase 189).
+- More time: listen-once is flat at 0.500 by 16000 ticks; the new setup reaches 0.614 (phase 191).
+
+**Open, in the order I would take them:**
+1. *Where to leave the wall.* A rule that stays on the wall until near the target's side, with a time limit, tests the leg-length finding. Write the pass rule first and
+   watch the never-stopped share. The owner rejected going *back* to a wall for a re-fix; this only changes where the robot leaves. Needs the owner's OK.
+2. *Then RL*, if such a rule helps: the decision to learn is when and where to leave, per robot. The bar is 0.583, not D3 alone. Both rules must first be ported into
+   `python/` (default off, with tests and a bit-identity check against `ev_17`), so that the trainer and the harness share them.
+3. *For the paper:* more noise levels, at least 3 training seeds for any RL claim, a literature check. Nothing from phases 185–192 is in the paper.
+4. Does the corner trap affect the older D3 and oracle numbers? Seen so far only in the listen-once logs.
+
+**Pitfalls met:** run the test suite in one process (Unity tests share a port); a 4-arena CPU cell takes about 10 min with 5 in parallel × 4 threads; pilot a movement
+rule and check its mechanics before scoring it (phases 189 and 190 each needed four versions); background waiters are killed after 2 h but systemd units are not.

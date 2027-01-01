@@ -264,6 +264,10 @@ class Trainer:
         worker.belief[k] = {}
         if hasattr(worker, "bias_kf"):
             worker.bias_kf[k] = {}
+        if hasattr(worker, "bias_kf_updates"):
+            worker.bias_kf_updates[k] = {}
+        if getattr(worker, "_pending_peer_fuse", None) is not None:
+            worker._pending_peer_fuse = None
         worker.pending_find_reward[k] = {}
         worker.step_count[k] = 0
         worker.ep_reward[k] = 0.0
@@ -363,6 +367,9 @@ class Trainer:
                      # the learned receiver's trust gate (config.recv_gate):
                      # a stale entry is the previous robot's fusion trust.
                      "recv_gate",
+                     # local bounded LRU per-sender recency memory (config.peer_recency_gate):
+                     # stale timestamps would come from last episode's robot holding this index.
+                     "peer_recency", "talk_recency", "_recency_evicted",
                      # the Gate-1 encounter probe's per-robot counters
                      # (config.encounter_probe): a stale entry is the
                      # previous robot's reception history.
@@ -378,6 +385,16 @@ class Trainer:
             d = getattr(worker, attr, None)
             if isinstance(d, dict):
                 d.pop(k, None)
+        # Tuple-keyed caches whose first element is the arena index:
+        # listen-once history (observation._peer_once) and two_agree hold
+        # buffer (observation._peer_hold). Without clearing on arena reset,
+        # episode 2+ inherits episode 1's fused-sender table and silently
+        # ignores previously heard robots across episodes.
+        for attr in ("_peer_once", "_peer_hold"):
+            d = getattr(worker, attr, None)
+            if isinstance(d, dict):
+                for key in [key for key in d if isinstance(key, tuple) and key and key[0] == k]:
+                    del d[key]
         if hasattr(worker, "simple_hilbert_order"):
             worker.simple_hilbert_order.pop(k, None)
         # The coordinator keeps this

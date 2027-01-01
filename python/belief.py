@@ -1081,7 +1081,7 @@ def heading_fix_apply(state, mean_xy, conf, conf_min, min_leg, max_rad, ratio_to
 
 
 def peer_ring_fuse(p, peer_xy, peer_conf, d_meas, use, generator, gate_frac = PEER_RING_GATE,
-                   jitter = PEER_RING_JITTER, safety = None):
+                   jitter = PEER_RING_JITTER, safety = None, peer_trust = None):
     """Fuse ONE heard peer claim per robot as a range ring (the shared rule).
 
     A claim is a point (the sender's stated position) at range d_meas = 1/s - 1
@@ -1106,10 +1106,18 @@ def peer_ring_fuse(p, peer_xy, peer_conf, d_meas, use, generator, gate_frac = PE
     if safety is not None and safety["mode"] == "bias_floor":
         # PAPER P4: the ring's sigma gets a floor for the sender's unobservable bias, sqrt(sig^2 + sig_b^2)
         sig = torch.sqrt(sig * sig + safety["bias_floor"] ** 2)
+    if peer_trust is not None:
+        # config.recv_gate, soft mode: g in [0, 1] widens the WEIGHTING sigma by
+        # 1/g. The agreement gate below keeps the claim's own sigma: gating on
+        # the widened ring let low trust accept claims full trust rejects.
+        sig_w = (sig / peer_trust.clamp(min = 0.05)).clamp(max = 0.5)
     d_pred = torch.sqrt((p[:, :, 0] - peer_xy[:, 0:1]) ** 2 + (p[:, :, 1] - peer_xy[:, 1:2]) ** 2)
     err = (d_pred - d_meas.view(-1, 1)) / sig.view(-1, 1)
     agree = (err.abs() < 2.0).float().mean(dim = 1)
     use = use & (agree >= gate_frac)
+    if peer_trust is not None:
+        sig = sig_w
+        err = (d_pred - d_meas.view(-1, 1)) / sig.view(-1, 1)
     mode = None if safety is None else safety["mode"]
     lw_extra = None
     if mode == "skip_confident":

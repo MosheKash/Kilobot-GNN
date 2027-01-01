@@ -427,7 +427,9 @@ def main(argv = None):
         # msg_head_prop_input (the transmission phase): recoverable from the
         # head_msg input width against head1's output width, so even a
         # checkpoint whose meta predates the field builds the right actor.
-        if _has("head_msg.weight") and _has("head1.weight"):
+        if "msg_head_prop_input" in meta:
+            msg_head_prop_input = bool(meta.get("msg_head_prop_input", False))
+        elif _has("head_msg.weight") and _has("head1.weight"):
             hm_key = "actor.head_msg.weight" if ("actor.head_msg.weight" in sd) else "head_msg.weight"
             h1_key = "actor.head1.weight" if ("actor.head1.weight" in sd) else "head1.weight"
             msg_head_prop_input = bool(int(sd[hm_key].shape[1]) > int(sd[h1_key].shape[0]))
@@ -498,7 +500,10 @@ def main(argv = None):
     # peak_servo may also be switched on by --cfg for a clone fitted without it
     cfg.peak_obs_proprio = bool(meta.get("peak_obs_proprio", False))
     cfg.peak_servo = bool(meta.get("peak_servo", False))
-    cfg.learned_veto = bool(args.learned_veto) and cfg.evidence_comms
+    cfg.peer_recency_gate = bool(meta.get("peer_recency_gate", False))
+    cfg.talk_recency_gate = bool(meta.get("talk_recency_gate", False))
+    cfg.learned_veto = bool(args.learned_veto) and (
+        cfg.evidence_comms or (cfg.belief_comms and not cfg.belief_comms_learned))
     cfg.learned_self_trust = bool(args.learned_self_trust) and cfg.evidence_comms
     if cfg.evidence_comms:
         from belief import set_peer_conf_min as _spcm
@@ -757,6 +762,8 @@ def main(argv = None):
     blob = {"mode": args.mode, "weights": args.weights, "meta": meta,
             "args": vars(args), "samples": samples, "final": final,
             "seconds": time.time() - t0}
+    if cfg.recv_gate or cfg.learned_veto:
+        blob["gate_stats"] = [dict(getattr(w, "_gate_stats", {})) for w in workers]
     if args.encounter_probe:
         probe_rows = []
         for wi, worker in enumerate(workers):

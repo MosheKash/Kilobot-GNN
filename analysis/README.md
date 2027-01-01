@@ -123,3 +123,5 @@ gh release create v1.0 ../results/release/kilobot-gnn-cells.tar.gz ../results/re
 ```
 
 If the contents change, publish a new release tag and update `RELEASE` and the checksums in `get_cells.sh`.
+- `upstream/calibrate_first/run.sh` runs clone D3 with two movement rules added after the paper: stay on the wall until the wheel bias
+  is calibrated, and escape from corners. It is not part of the paper's numbers.

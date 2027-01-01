@@ -339,9 +339,10 @@ def apply_warm_start_message_policy(policy, cfg):
                 # sigma x1.018 -- within a rounding error of today's
                 # ungated fusion. PPO learns from there whether to close
                 # the gate (or, in principle, open it past 1).
-                policy.actor.head_msg.bias[3] = 2.0
-                print("receiver gate init: message slot 3 bias +2.0 (g ~ 0.98 "
-                      "= the ungated receiver; PPO learns from there)")
+                recv_gate_init = _env_float("KILOBOT_RECV_GATE_INIT", 2.0)
+                policy.actor.head_msg.bias[3] = recv_gate_init
+                print("receiver gate init: message slot 3 bias %+.2f (g ~ %.2f; "
+                      "PPO learns from there)" % (recv_gate_init, 0.5 * (math.tanh(recv_gate_init) + 1.0)))
             if getattr(cfg, "learned_veto", False):
                 # The learned broadcast veto (config.learned_veto, T2): the
                 # zeroed head + the checkpoint's msg log_std (-0.5 -> std
@@ -448,6 +449,21 @@ def make_actor_opt(policy, cfg):
         if msg_params:
             for p in msg_params:
                 p.requires_grad_(True)
+        # Per-row freeze when KILOBOT_PPO_ACTIVE_SLOTS selects message slot(s):
+        # zero gradients on every inactive row of head_msg so payload/unused
+        # weights stay bit-identical while only the gate row(s) update.
+        from policy import parse_active_slots
+        from kilobot_gnn import MESSAGE_SIZE
+        active_slots = parse_active_slots(getattr(cfg, "ppo_active_slots", ""))
+        msg_slots = [s for s in active_slots if s < MESSAGE_SIZE]
+        if active_slots and msg_slots and hasattr(policy.actor, "head_msg"):
+            hm = policy.actor.head_msg
+            row_mask = torch.zeros(MESSAGE_SIZE, dtype=hm.bias.dtype, device=hm.bias.device)
+            for s in msg_slots:
+                row_mask[s] = 1.0
+            hm.weight.register_hook(lambda g, m=row_mask: g * m.to(g.device, g.dtype).view(-1, 1))
+            hm.bias.register_hook(lambda g, m=row_mask: g * m.to(g.device, g.dtype))
+            print("FREEZE_REST: training head_msg rows %s only (lr=%s)" % (msg_slots, msg_lr or cfg.actor_lr))
         return torch.optim.Adam(msg_params, lr = msg_lr or cfg.actor_lr)
     if msg_lr > 0.0 and msg_params:
         other = [p for n, p in policy.named_parameters() if "head_msg" not in n]
@@ -742,6 +758,7 @@ def main():
     cfg.entropy_coef = _env_float("KILOBOT_ENTROPY_COEF", cfg.entropy_coef)
     cfg.clip = _env_float("KILOBOT_CLIP", cfg.clip)
     cfg.ppo_epochs = _env_int("KILOBOT_PPO_EPOCHS", cfg.ppo_epochs)
+    cfg.ppo_active_slots = _env("KILOBOT_PPO_ACTIVE_SLOTS", cfg.ppo_active_slots)
     cfg.minibatch = _env_int("KILOBOT_MINIBATCH", cfg.minibatch)
     cfg.gamma = _env_float("KILOBOT_GAMMA", cfg.gamma)
     cfg.info_reward = _env_float("KILOBOT_INFO_REWARD", cfg.info_reward)
@@ -1026,10 +1043,9 @@ def main():
         raise SystemExit("KILOBOT_REFERRAL_HOMING requires KILOBOT_EVIDENCE_COMMS: the "
                          "referral store's senders are the evidence channel's disclosure "
                          "writers (eval_closed_loop applies the same AND)")
-    if cfg.learned_veto and not cfg.evidence_comms:
-        raise SystemExit("KILOBOT_LEARNED_VETO requires KILOBOT_EVIDENCE_COMMS: slot 6 "
-                         "is a veto only under the disclosure wire format (eval_closed_loop "
-                         "applies the same AND)")
+    if cfg.learned_veto and not (cfg.evidence_comms or (cfg.belief_comms and not cfg.belief_comms_learned)):
+        raise SystemExit("KILOBOT_LEARNED_VETO requires KILOBOT_EVIDENCE_COMMS or plain "
+                         "honest KILOBOT_BELIEF_COMMS (slot 6 talk gate)")
     if cfg.learned_self_trust and not cfg.evidence_comms:
         raise SystemExit("KILOBOT_LEARNED_SELF_TRUST requires KILOBOT_EVIDENCE_COMMS: "
                          "slot 7 is a self-trust annotation only under the disclosure "
@@ -1181,6 +1197,14 @@ def main():
     cfg.filter_bias_sigma = _env_float("KILOBOT_FILTER_BIAS_SIGMA", cfg.filter_bias_sigma)
     cfg.filter_bias_fix_sigma = _env_float("KILOBOT_FILTER_BIAS_FIX_SIGMA", cfg.filter_bias_fix_sigma)
     cfg.filter_wall_twist_noise = _env_float("KILOBOT_FILTER_WALL_TWIST_NOISE", cfg.filter_wall_twist_noise)
+    cfg.beacon_require_bias_kf = _env_bool("KILOBOT_BEACON_REQUIRE_BIAS_KF", cfg.beacon_require_bias_kf)
+    cfg.peer_listen_uncalibrated_only = _env_bool("KILOBOT_PEER_LISTEN_UNCALIBRATED_ONLY", cfg.peer_listen_uncalibrated_only)
+    cfg.peer_listen_min_fix_path_u = _env_float("KILOBOT_PEER_LISTEN_MIN_FIX_PATH_U", cfg.peer_listen_min_fix_path_u)
+    cfg.recv_gate_hard = _env_bool("KILOBOT_RECV_GATE_HARD", cfg.recv_gate_hard)
+    cfg.talk_recency_gate = _env_bool("KILOBOT_TALK_RECENCY_GATE", cfg.talk_recency_gate)
+    cfg.peer_recency_gate = _env_bool("KILOBOT_PEER_RECENCY_GATE", cfg.peer_recency_gate)
+    cfg.peer_recency_capacity = _env_int("KILOBOT_PEER_RECENCY_CAPACITY", cfg.peer_recency_capacity)
+    cfg.peer_recency_scale_ticks = _env_float("KILOBOT_PEER_RECENCY_SCALE_TICKS", cfg.peer_recency_scale_ticks)
     cfg.teacher_ckpt = _env("KILOBOT_TEACHER_CKPT", cfg.teacher_ckpt)
     cfg.teacher_beta0 = _env_float("KILOBOT_TEACHER_BETA0", cfg.teacher_beta0)
     cfg.teacher_anneal_iters = _env_int("KILOBOT_TEACHER_ANNEAL_ITERS", cfg.teacher_anneal_iters)

@@ -61,6 +61,8 @@ def architecture_meta(actor, meta=None):
         "fix_path_proprio": bool(getattr(actor, "fix_path_proprio", False)),
         "peak_obs_proprio": bool(getattr(actor, "peak_obs_proprio", False)),
         "peak_servo": bool(getattr(actor, "peak_servo", False)),
+        "peer_recency_gate": bool(getattr(actor, "peer_recency_gate", False)),
+        "talk_recency_gate": bool(getattr(actor, "talk_recency_gate", False)),
         "oracle_residual": float(getattr(actor, "oracle_residual", 0.0)),
         "oracle_residual_turn": float(getattr(actor, "oracle_residual_turn", 0.0)),
         "oracle_head_form": str(getattr(actor, "oracle_form", "simple")),
